@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Forms Automation & Learner",
+  "name": "FormPulse AI",
   "version": "1.0.0",
-  "description": "Automate Microsoft Forms with high fidelity using Gemini AI and human-like interaction.",
+  "description": "Smart Microsoft Forms automation with human-like entropy and Gemini AI.",
   "icons": {
     "16": "icon16.png",
     "32": "icon32.png",

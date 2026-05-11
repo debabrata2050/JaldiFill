@@ -22,6 +22,7 @@ export class EntropyCollector {
 
     document.addEventListener('mousemove', this.handleMouseMove);
     document.addEventListener('keydown', this.handleKeyDown);
+    document.addEventListener('wheel', this.handleWheel, { passive: true });
     console.log('[Entropy] Collection started');
   }
 
@@ -29,7 +30,14 @@ export class EntropyCollector {
     this.isCollecting = false;
     document.removeEventListener('mousemove', this.handleMouseMove);
     document.removeEventListener('keydown', this.handleKeyDown);
+    document.removeEventListener('wheel', this.handleWheel);
     console.log(`[Entropy] Collection stopped. Samples: timing=${this.timingBuffer.length}, coords=${this.coordBuffer.length}, velocity=${this.velocityBuffer.length}`);
+  }
+
+  getProgress(): number {
+    const maxSamples = 200; // Target number of samples for 100%
+    const currentSamples = this.coordBuffer.length + this.velocityBuffer.length + (this.timingBuffer.length * 0.5);
+    return Math.min(100, Math.round((currentSamples / maxSamples) * 100));
   }
 
   private handleMouseMove = (e: MouseEvent) => {
@@ -59,6 +67,22 @@ export class EntropyCollector {
     this.lastX = e.clientX;
     this.lastY = e.clientY;
     this.lastTime = now;
+  };
+
+  private handleWheel = (e: WheelEvent) => {
+    if (!this.isCollecting) return;
+    if (this.timingBuffer.length > 1000) return;
+
+    const now = performance.now();
+    const delta = now - this.lastTime;
+    this.lastTime = now;
+
+    if (delta > 3) {
+      this.timingBuffer.push(delta);
+    }
+    
+    // Add wheel delta as extra entropy
+    this.velocityBuffer.push(Math.abs(e.deltaY));
   };
 
   private handleKeyDown = (_e: KeyboardEvent) => {

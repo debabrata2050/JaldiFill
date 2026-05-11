@@ -25,14 +25,14 @@ function log(level: 'info' | 'warn' | 'error' | 'success', message: string) {
 chrome.runtime.onMessage.addListener((message: any, _sender: chrome.runtime.MessageSender, sendResponse: (response?: any) => void) => {
 
   if (message.type === 'SCAN_FORM') {
-    log('info', 'Starting automatic form scan...');
-    // Wait a moment for any lazy-loaded content
+    log('info', 'Scanning for questions...');
     setTimeout(() => {
-      const fields = scanner.scan();
+      const existingFields = message.recipe?.fields || [];
+      const fields = scanner.scan(existingFields);
       const recipe: FormRecipe = { url: window.location.href, fields };
-      log('success', `Scan complete: ${fields.length} fields detected`);
+      log('success', `Scan complete: ${fields.length} total fields in recipe`);
       sendResponse({ success: true, recipe });
-    }, 1500);
+    }, 1000);
     return true;
   }
 
@@ -63,7 +63,9 @@ chrome.runtime.onMessage.addListener((message: any, _sender: chrome.runtime.Mess
 
   if (message.type === 'RUN_AUTOMATION') {
     automationStopped = false;
-    runAutomationLoop(message.recipe, message.totalSubmissions || 1)
+    const minDelay = message.minDelay || 400;
+    const maxDelay = message.maxDelay || 1200;
+    runAutomationLoop(message.recipe, message.totalSubmissions || 1, minDelay, maxDelay)
       .then(() => sendResponse({ success: true }))
       .catch((err) => sendResponse({ error: err.message }));
     return true;
@@ -77,10 +79,61 @@ chrome.runtime.onMessage.addListener((message: any, _sender: chrome.runtime.Mess
     return true;
   }
 
+  if (message.type === 'TEST_QUESTION') {
+    testQuestion(message.field)
+      .then(() => sendResponse({ success: true }))
+      .catch((err) => sendResponse({ error: err.message }));
+    return true;
+  }
+
+  if (message.type === 'GET_ENTROPY_PROGRESS') {
+    sendResponse({ progress: entropy.getProgress() });
+    return true;
+  }
+
   return false;
 });
 
-// ─── Robust Element Finder ──────────────────────────────────────────
+// ─── Testing a single question ──────────────────────────────────────
+
+async function testQuestion(field: FormField) {
+  log('info', `Testing question: "${field.title}"`);
+  const seed = entropy.getSeed() + Math.random();
+  DataGenerator.generatePersona(seed);
+
+  try {
+    if (field.type === 'text' || field.type === 'textarea') {
+      const element = await findElementByRobustSelector(field.id);
+      if (!element) throw new Error('Element not found');
+      const answer = await DataGenerator.generateAnswer(field, seed);
+      await Humanizer.simulateTyping(element as HTMLInputElement, answer);
+    } else if (field.type === 'radio' || field.type === 'likert') {
+      const element = await findElementByRobustSelector(field.id);
+      if (element) {
+        await Humanizer.simulateMouseClick(element);
+      } else throw new Error(`${field.type} option not found`);
+    } else if (field.type === 'checkbox') {
+      const element = await findElementByRobustSelector(field.id);
+      if (element) await Humanizer.simulateMouseClick(element);
+      else throw new Error('Checkbox not found');
+    } else if (field.type === 'dropdown') {
+      const container = findQuestionContainer(field.title);
+      if (container) await Humanizer.simulateDropdownSelect(container, field.optionIndex || 0);
+      else throw new Error('Dropdown not found');
+    } else if (field.type === 'rating') {
+      const container = findQuestionContainer(field.title);
+      if (container) await Humanizer.simulateRating(container, field.optionIndex || 0);
+      else throw new Error('Rating not found');
+    } else {
+      log('warn', `Test not fully supported for type: ${field.type}`);
+    }
+  } catch (err: any) {
+    log('error', `Test failed: ${err.message}`);
+    throw err;
+  }
+}
+
+// ─── Form Field Interaction ─────────────────────────────────────────
 
 async function findElementByRobustSelector(selector: string): Promise<HTMLElement | null> {
   if (!selector.startsWith('ROBUST|')) {
@@ -99,14 +152,35 @@ async function findElementByRobustSelector(selector: string): Promise<HTMLElemen
   ));
 
   // Find the container that matches our title
-  const targetContainer = containers.find(c => {
+  let targetContainer = containers.find(c => {
     const titleEl = c.querySelector(
       '[data-automation-id="questionTitle"], .office-form-question-title, span[role="heading"]'
     );
-    return titleEl?.textContent?.trim().replace(/\*$/, '').trim() === title.trim();
+    const containerTitle = titleEl?.textContent?.trim().replace(/\*$/, '').trim() || '';
+    return title.startsWith(containerTitle);
   });
 
   if (!targetContainer) return null;
+
+  // If it's a Likert row, narrow down to the specific row
+  if (title.includes(' - ')) {
+    const subTitle = title.split(' - ').slice(1).join(' - ').trim();
+    const rows = Array.from(targetContainer.querySelectorAll('.office-form-likert-row, [role="row"], [role="radiogroup"]'));
+    const targetRow = rows.find(r => {
+      const rowHeader = r.querySelector('.office-form-likert-row-label, [role="rowheader"], td:first-child');
+      const headerText = rowHeader?.textContent?.trim() || '';
+      if (headerText === subTitle) return true;
+      if (r.getAttribute('aria-label')?.trim() === subTitle) return true;
+      
+      const firstRadio = r.querySelector('[role="radio"], input[type="radio"]');
+      if (firstRadio) {
+          const ariaLabel = firstRadio.getAttribute('aria-label') || '';
+          if (ariaLabel.startsWith(subTitle)) return true;
+      }
+      return false;
+    });
+    if (targetRow) targetContainer = targetRow;
+  }
 
   // Find the appropriate input element based on type and index
   let candidates: Element[];
@@ -144,17 +218,41 @@ function findQuestionContainer(title: string): Element | null {
   const containers = Array.from(document.querySelectorAll(
     '[data-automation-id="questionItem"], [role="listitem"], .office-form-question'
   ));
-  return containers.find(c => {
+  let targetContainer = containers.find(c => {
     const titleEl = c.querySelector(
       '[data-automation-id="questionTitle"], .office-form-question-title, span[role="heading"]'
     );
-    return titleEl?.textContent?.trim().replace(/\*$/, '').trim() === title.trim();
+    const containerTitle = titleEl?.textContent?.trim().replace(/\*$/, '').trim() || '';
+    return title.startsWith(containerTitle);
   }) || null;
+
+  if (!targetContainer) return null;
+
+  if (title.includes(' - ')) {
+    const subTitle = title.split(' - ').slice(1).join(' - ').trim();
+    const rows = Array.from(targetContainer.querySelectorAll('.office-form-likert-row, [role="row"], [role="radiogroup"]'));
+    const targetRow = rows.find(r => {
+      const rowHeader = r.querySelector('.office-form-likert-row-label, [role="rowheader"], td:first-child');
+      const headerText = rowHeader?.textContent?.trim() || '';
+      if (headerText === subTitle) return true;
+      if (r.getAttribute('aria-label')?.trim() === subTitle) return true;
+      
+      const firstRadio = r.querySelector('[role="radio"], input[type="radio"]');
+      if (firstRadio) {
+          const ariaLabel = firstRadio.getAttribute('aria-label') || '';
+          if (ariaLabel.startsWith(subTitle)) return true;
+      }
+      return false;
+    });
+    if (targetRow) return targetRow;
+  }
+
+  return targetContainer;
 }
 
 // ─── Fill a single form ─────────────────────────────────────────────
 
-async function fillForm(recipe: FormRecipe) {
+async function fillForm(recipe: FormRecipe, minDelay: number, maxDelay: number) {
   const seed = entropy.getSeed();
   DataGenerator.generatePersona(seed);
 
@@ -183,7 +281,7 @@ async function fillForm(recipe: FormRecipe) {
         const answer = await DataGenerator.generateAnswer(firstField, seed + Math.random());
         await Humanizer.simulateTyping(element as HTMLInputElement, answer);
 
-      } else if (firstField.type === 'radio') {
+      } else if (firstField.type === 'radio' || firstField.type === 'likert') {
         // Pick a random option from the available radio buttons
         const answer = await DataGenerator.generateAnswer(firstField, seed + Math.random());
         const optionIndex = parseInt(answer) || 0;
@@ -192,7 +290,7 @@ async function fillForm(recipe: FormRecipe) {
         if (element) {
           await Humanizer.simulateMouseClick(element);
         } else {
-          log('warn', `Radio option not found for: "${title}"`);
+          log('warn', `${firstField.type} option not found for: "${title}"`);
         }
 
       } else if (firstField.type === 'checkbox') {
@@ -245,7 +343,7 @@ async function fillForm(recipe: FormRecipe) {
       }
 
       // Randomized pause between fields
-      await Humanizer.sleep(400, 1200);
+      await Humanizer.sleep(minDelay, maxDelay);
 
     } catch (err: any) {
       log('error', `Error filling "${title}": ${err.message}`);
@@ -255,7 +353,7 @@ async function fillForm(recipe: FormRecipe) {
 
 // ─── Multi-Submission Loop ──────────────────────────────────────────
 
-async function runAutomationLoop(recipe: FormRecipe, totalSubmissions: number) {
+async function runAutomationLoop(recipe: FormRecipe, totalSubmissions: number, minDelay: number, maxDelay: number) {
   if (automationRunning) {
     log('warn', 'Automation already running');
     return;
@@ -290,13 +388,40 @@ async function runAutomationLoop(recipe: FormRecipe, totalSubmissions: number) {
       // Wait for form to be fully loaded
       await waitForFormReady();
 
-      // Fill the form
-      await fillForm(recipe);
+      let pageComplete = false;
+      while (!pageComplete && !automationStopped) {
+        // Fill what's on the current page
+        await fillForm(recipe, minDelay, maxDelay);
+
+        if (automationStopped) break;
+
+        // Check for "Next" vs "Submit"
+        const nextBtn = (
+          document.querySelector('button[data-automation-id="nextButton"]') ||
+          Array.from(document.querySelectorAll('button')).find(b => b.textContent?.includes('Next'))
+        ) as HTMLElement | null;
+
+        const submitBtn = (
+          document.querySelector('button[data-automation-id="submitButton"]') ||
+          document.querySelector('.office-form-bottom-button') ||
+          Array.from(document.querySelectorAll('button')).find(b => b.textContent?.includes('Submit'))
+        ) as HTMLElement | null;
+
+        if (nextBtn && (!submitBtn || nextBtn.offsetParent !== null)) {
+          log('info', 'Multi-step detected: Clicking Next...');
+          await Humanizer.simulateMouseClick(nextBtn);
+          await Humanizer.sleep(1500, 3000);
+          await waitForFormReady();
+          // Continue loop to fill next page
+        } else {
+          pageComplete = true;
+        }
+      }
 
       if (automationStopped) break;
 
-      // Submit
-      log('info', 'Clicking submit button...');
+      // Final Submit
+      log('info', 'Final step: Clicking submit...');
       chrome.runtime.sendMessage({
         type: 'UPDATE_PROGRESS',
         currentSubmission: submissionNum,

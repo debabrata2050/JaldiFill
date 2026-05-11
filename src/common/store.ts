@@ -10,6 +10,14 @@ export interface AutomationConfig {
   isEntropyCharged?: boolean;
   logs: LogEntry[];
   useAI: boolean;
+  uiState?: {
+    activeTab?: string;
+    showRecipe?: boolean;
+    showLogs?: boolean;
+    showImport?: boolean;
+  };
+  minDelayMs?: number;
+  maxDelayMs?: number;
 }
 
 export interface FormRecipe {
@@ -19,16 +27,18 @@ export interface FormRecipe {
 
 export interface FormField {
   id: string;
-  type: 'text' | 'textarea' | 'radio' | 'checkbox' | 'dropdown' | 'date' | 'rating' | 'ranking' | 'file';
+  type: 'text' | 'textarea' | 'radio' | 'checkbox' | 'dropdown' | 'date' | 'rating' | 'ranking' | 'file' | 'likert';
   title: string;
   required: boolean;
   options?: string[];
   placeholder?: string;
   charLimit?: number;
+  wordLimit?: number;
   constraints?: string;
   enabled: boolean;       // user can disable per-question
   useAI: boolean;         // user can toggle AI per-question
   manualOverride?: string; // user can type a fixed answer
+  optionIndex?: number;    // used to identify specific option index
 }
 
 export interface LogEntry {
@@ -56,6 +66,13 @@ export const defaultConfig: AutomationConfig = {
   isEntropyCharged: false,
   logs: [],
   useAI: true,
+  uiState: {
+    activeTab: 'main',
+    showRecipe: false,
+    showLogs: false,
+  },
+  minDelayMs: 400,
+  maxDelayMs: 1200,
 };
 
 export const loadConfig = async (): Promise<AutomationConfig> => {

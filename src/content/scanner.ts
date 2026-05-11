@@ -8,23 +8,28 @@ export class FormScanner {
 
   /**
    * Scan the entire form and return a structured list of FormFields.
+   * If existingFields is provided, it merges new fields avoiding duplicates by ID.
    */
-  scan(): FormField[] {
-    const fields: FormField[] = [];
+  scan(existingFields: FormField[] = []): FormField[] {
+    const fields: FormField[] = [...existingFields];
+    const existingIds = new Set(fields.map(f => f.id));
 
-    // Microsoft Forms renders questions inside containers with these selectors
     const containers = this.findQuestionContainers();
     console.log(`[Scanner] Found ${containers.length} question containers`);
 
     for (let i = 0; i < containers.length; i++) {
       const container = containers[i];
       const detected = this.analyzeContainer(container, i);
-      if (detected.length > 0) {
-        fields.push(...detected);
+      
+      for (const field of detected) {
+        if (!existingIds.has(field.id)) {
+          fields.push(field);
+          existingIds.add(field.id);
+        }
       }
     }
 
-    console.log(`[Scanner] Total fields extracted: ${fields.length}`);
+    console.log(`[Scanner] Total unique fields in recipe: ${fields.length}`);
     return fields;
   }
 
@@ -64,6 +69,12 @@ export class FormScanner {
 
     const required = this.isRequired(container);
     const type = this.detectType(container);
+
+    // Special handling for Likert grids
+    if (type === 'likert') {
+      return this.handleLikertGrid(container, title, required);
+    }
+
     const options = this.extractOptions(container, type);
     const placeholder = this.extractPlaceholder(container);
     const charLimit = this.extractCharLimit(container);
@@ -195,6 +206,10 @@ export class FormScanner {
   }
 
   private detectType(container: Element): FormField['type'] {
+    // Likert
+    const likertRows = container.querySelectorAll('[role="radiogroup"]');
+    if (container.querySelector('.office-form-likert, [data-automation-id="likertQuestionItem"], [role="grid"], [data-automation-id="matrixQuestionItem"]') || likertRows.length > 1) return 'likert';
+    
     // Radio group
     if (container.querySelector('[role="radiogroup"], input[type="radio"], [role="radio"]')) return 'radio';
     // Checkbox
@@ -202,7 +217,7 @@ export class FormScanner {
     // Dropdown / combobox
     if (container.querySelector('select, [role="combobox"], [role="listbox"], .office-form-dropdown, [data-automation-id="dropdownTitle"]')) return 'dropdown';
     // Rating (stars or number scale)
-    if (container.querySelector('.office-form-rating, [data-automation-id="ratingItem"], .office-form-likert, [role="slider"]')) return 'rating';
+    if (container.querySelector('.office-form-rating, [data-automation-id="ratingItem"], [role="slider"]')) return 'rating';
     // Ranking (drag and drop)
     if (container.querySelector('.office-form-ranking, [data-automation-id="rankingItem"]')) return 'ranking';
     // Date
@@ -324,6 +339,72 @@ export class FormScanner {
       if (match) return parseInt(match[1]);
     }
     return undefined;
+  }
+
+  private handleLikertGrid(container: Element, parentTitle: string, required: boolean): FormField[] {
+    const fields: FormField[] = [];
+    
+    // 1. Find columns (options)
+    const columnLabels = Array.from(container.querySelectorAll('.office-form-likert-column-label, [role="columnheader"]'))
+      .map(el => el.textContent?.trim() || '')
+      .filter(Boolean);
+
+    // 2. Find rows (sub-questions)
+    let rows = Array.from(container.querySelectorAll('.office-form-likert-row, [role="row"]:not([role="rowheader"])'));
+    if (rows.length === 0) {
+      // Fallback to radiogroups
+      rows = Array.from(container.querySelectorAll('[role="radiogroup"]'));
+    }
+    
+    for (const row of rows) {
+      const rowTitleEl = row.querySelector('.office-form-likert-row-label, [role="rowheader"], td:first-child');
+      let subTitle = rowTitleEl?.textContent?.trim() || '';
+      
+      if (!subTitle && row.hasAttribute('aria-label')) {
+        subTitle = row.getAttribute('aria-label')?.trim() || '';
+      }
+
+      if (!subTitle) {
+        // If we still don't have a subTitle, try to extract it from the first radio button's label
+        const firstRadio = row.querySelector('[role="radio"], input[type="radio"]');
+        if (firstRadio) {
+          const label = this.findLabelForElement(firstRadio, row);
+          if (label) {
+            // Usually the label for a Likert radio is "Row Title. Column Title."
+            const parts = label.split('.');
+            if (parts.length > 1) {
+              subTitle = parts[0].trim();
+            } else {
+               subTitle = label;
+            }
+          }
+        }
+      }
+
+      const fullTitle = subTitle ? `${parentTitle} - ${subTitle}` : parentTitle;
+      const radioButtons = Array.from(row.querySelectorAll('[role="radio"], input[type="radio"]'));
+      if (radioButtons.length === 0) continue;
+      
+      // If column labels are missing or don't match radio count, try to infer
+      const options = columnLabels.length === radioButtons.length ? columnLabels : 
+                      radioButtons.map((_, i) => `${subTitle} Option ${i + 1}`);
+
+      // Create one field per option for this row
+      radioButtons.forEach((_btn, optIndex) => {
+        fields.push({
+          id: `ROBUST|${fullTitle}|radio|${optIndex}`,
+          type: 'likert',
+          title: fullTitle,
+          required,
+          options,
+          enabled: true,
+          useAI: false,
+          optionIndex: optIndex,
+        } as FormField);
+      });
+    }
+
+    return fields;
   }
 
   private findLabelForElement(element: Element, container: Element): string {

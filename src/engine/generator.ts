@@ -105,9 +105,10 @@ export class DataGenerator {
           persona?.tone === 'technical' ? 'Use a technical, precise tone.' :
           'Use a friendly, warm tone.';
 
-        const charLimit = field.charLimit ? `Keep it under ${field.charLimit} characters.` : 'Keep it between 20-100 words.';
+        const wordLimit = field.wordLimit ? `Keep it under ${field.wordLimit} words.` : '';
+        const charLimit = field.charLimit ? `Keep it under ${field.charLimit} characters.` : (wordLimit ? '' : 'Keep it between 20-50 words.');
 
-        const prompt = `Generate a realistic, unique answer for a survey/form field titled: "${field.title}". ${toneInstruction} ${charLimit} Respond ONLY with the answer text, no quotes or explanations. Make it sound like a real person wrote it. Seed: ${seed}`;
+        const prompt = `Generate a realistic, unique answer for a survey/form field titled: "${field.title}". ${toneInstruction} ${wordLimit} ${charLimit} Respond ONLY with the answer text, no quotes or explanations. Make it sound like a real person wrote it. Seed: ${seed}`;
 
         const response = await new Promise<any>((resolve) => {
           chrome.runtime.sendMessage(
@@ -131,10 +132,11 @@ export class DataGenerator {
 
     // Faker fallback for open-ended text
     if (field.type === 'textarea') {
-      return faker.lorem.paragraph({ min: 1, max: 3 });
+      const maxWords = field.wordLimit || 30;
+      return faker.lorem.words({ min: 10, max: maxWords });
     }
 
-    return faker.lorem.sentence();
+    return faker.lorem.sentence({ min: 3, max: field.wordLimit || 10 });
   }
 
   /**

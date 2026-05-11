@@ -1,13 +1,14 @@
 import { useState, useEffect, useCallback } from 'react';
-import { Play, RefreshCw, Key, Database, MousePointer2, Download, Upload, AlertTriangle, StopCircle, Scan, Eye, EyeOff, Sparkles, ChevronDown, ChevronUp } from 'lucide-react';
+import { Play, RefreshCw, Key, Database, MousePointer2, Download, Upload, AlertTriangle, StopCircle, Scan, Eye, EyeOff, Sparkles, ChevronDown, ChevronUp, Trash2 } from 'lucide-react';
 import type { AutomationConfig, FormRecipe, LogEntry } from '../common/store';
 
 const TYPE_BADGES: Record<string, { label: string; color: string }> = {
   text: { label: 'Text', color: '#0078d4' },
-  textarea: { label: 'Long Text', color: '#5c2d91' },
-  radio: { label: 'Radio', color: '#e3008c' },
-  checkbox: { label: 'Checkbox', color: '#008272' },
-  dropdown: { label: 'Dropdown', color: '#ca5010' },
+  textarea: { label: 'Text', color: '#5c2d91' },
+  radio: { label: 'Choice', color: '#e3008c' },
+  checkbox: { label: 'Choice', color: '#008272' },
+  dropdown: { label: 'Choice', color: '#ca5010' },
+  likert: { label: 'Likert', color: '#004e8c' },
   rating: { label: 'Rating', color: '#ffb900' },
   ranking: { label: 'Ranking', color: '#498205' },
   date: { label: 'Date', color: '#0063b1' },
@@ -20,11 +21,8 @@ export default function App() {
   const [isCharging, setIsCharging] = useState(false);
   const [isApiKeySet, setIsApiKeySet] = useState(false);
   const [countdown, setCountdown] = useState(5);
-  const [showRecipe, setShowRecipe] = useState(false);
   const [importText, setImportText] = useState('');
-  const [showImport, setShowImport] = useState(false);
   const [connError, setConnError] = useState<string | null>(null);
-  const [showLogs, setShowLogs] = useState(false);
   const [scanning, setScanning] = useState(false);
 
   const isEntropyCharged = config?.isEntropyCharged || false;
@@ -35,6 +33,7 @@ export default function App() {
     if (!isRunning) return;
     const interval = setInterval(() => {
       chrome.runtime.sendMessage({ type: 'GET_CONFIG' }, (r: any) => {
+        if (chrome.runtime.lastError) return;
         if (r && !r.error) setConfig(r);
       });
     }, 2000);
@@ -42,24 +41,50 @@ export default function App() {
   }, [isRunning]);
 
   useEffect(() => {
-    let retries = 0;
-    const fetch = () => {
+    const fetchInitial = async () => {
+      // 1. Try background first (for consistent state)
       chrome.runtime.sendMessage({ type: 'GET_CONFIG' }, (r: any) => {
-        if (chrome.runtime.lastError) {
-          if (++retries > 3) { setConfig({ submissionsRequired: 1, currentSubmission: 0, successCount: 0, failureCount: 0, status: 'idle', recipe: null, logs: [], useAI: true }); return; }
-          setTimeout(fetch, 1000); return;
+        if (!chrome.runtime.lastError && r && !r.error) {
+          setConfig(r);
+        } else {
+          // 2. Fallback to direct storage if background is sleeping
+          import('../common/store').then(({ loadConfig }) => {
+            loadConfig().then(setConfig);
+          });
         }
-        if (r && !r.error) { setConfig(r); setConnError(null); }
+      });
+
+      chrome.runtime.sendMessage({ type: 'CHECK_KEY' }, (r: any) => { 
+        if (!chrome.runtime.lastError && r?.isSet) setIsApiKeySet(true); 
       });
     };
-    fetch();
-    chrome.runtime.sendMessage({ type: 'CHECK_KEY' }, (r: any) => { if (r?.isSet) setIsApiKeySet(true); });
+
+    fetchInitial();
+
+    // Unified state listener: Sync across popup and sidepanel
+    const listener = (changes: { [key: string]: chrome.storage.StorageChange }) => {
+      if (changes.config) {
+        setConfig(changes.config.newValue as AutomationConfig);
+      }
+    };
+    chrome.storage.onChanged.addListener(listener);
+    return () => chrome.storage.onChanged.removeListener(listener);
   }, []);
 
   const safeSend = useCallback(async (tabId: number, msg: any): Promise<any> => {
+    // Check if the tab is still open and has a valid URL
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab || !tab.url || !tab.url.includes('forms.')) {
+      setConnError('Please open a Microsoft Forms page first.');
+      return null;
+    }
+
     return new Promise(resolve => {
       chrome.tabs.sendMessage(tabId, msg, r => {
-        if (chrome.runtime.lastError) { setConnError('Cannot reach page. Refresh the Microsoft Forms tab.'); resolve(null); }
+        if (chrome.runtime.lastError) { 
+          setConnError('Connection lost. Please refresh the Microsoft Forms tab.'); 
+          resolve(null); 
+        }
         else { setConnError(null); resolve(r); }
       });
     });
@@ -75,9 +100,15 @@ export default function App() {
     const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
     if (!tabs[0]?.id) return;
     setScanning(true);
-    const resp = await safeSend(tabs[0].id, { type: 'SCAN_FORM' });
+    const resp = await safeSend(tabs[0].id, { type: 'SCAN_FORM', recipe: config?.recipe });
     setScanning(false);
     if (resp?.recipe) { save({ recipe: resp.recipe, status: 'idle' }); }
+  };
+
+  const handleClearRecipe = () => {
+    if (confirm('Are you sure you want to clear the current recipe?')) {
+      save({ recipe: null });
+    }
   };
 
   const handleStartRecording = async () => {
@@ -95,11 +126,26 @@ export default function App() {
     if (!tabs[0]?.id) return;
     const r = await safeSend(tabs[0].id, { type: 'START_ENTROPY' });
     if (!r) return;
-    setIsCharging(true); setCountdown(5);
-    const iv = setInterval(() => {
-      setCountdown(p => { if (p <= 1) { clearInterval(iv); finish(); return 0; } return p - 1; });
-    }, 1000);
-    const finish = async () => { if (tabs[0].id) await safeSend(tabs[0].id, { type: 'STOP_ENTROPY' }); setIsCharging(false); save({ isEntropyCharged: true }); };
+    setIsCharging(true); 
+    setCountdown(0);
+    
+    const iv = setInterval(async () => {
+      if (!tabs[0].id) return;
+      const progressResp = await safeSend(tabs[0].id, { type: 'GET_ENTROPY_PROGRESS' });
+      if (progressResp && typeof progressResp.progress === 'number') {
+        setCountdown(progressResp.progress);
+        if (progressResp.progress >= 100) {
+          clearInterval(iv);
+          await safeSend(tabs[0].id, { type: 'STOP_ENTROPY' });
+          setIsCharging(false);
+          save({ isEntropyCharged: true });
+        }
+      } else {
+        // Fallback if communication fails
+        clearInterval(iv);
+        setIsCharging(false);
+      }
+    }, 500);
   };
 
   const handleRun = async () => {
@@ -107,7 +153,13 @@ export default function App() {
     const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
     if (tabs[0]?.id) {
       save({ status: 'filling', currentSubmission: 0, successCount: 0, failureCount: 0, logs: [] });
-      await safeSend(tabs[0].id, { type: 'RUN_AUTOMATION', recipe: config.recipe, totalSubmissions: config.submissionsRequired });
+      await safeSend(tabs[0].id, { 
+        type: 'RUN_AUTOMATION', 
+        recipe: config.recipe, 
+        totalSubmissions: config.submissionsRequired,
+        minDelay: config.minDelayMs,
+        maxDelay: config.maxDelayMs
+      });
     }
   };
 
@@ -124,6 +176,12 @@ export default function App() {
     save({ recipe: { ...config.recipe, fields } });
   };
 
+  const handleRemoveField = (title: string) => {
+    if (!config?.recipe) return;
+    const fields = config.recipe.fields.filter(f => f.title !== title);
+    save({ recipe: { ...config.recipe, fields } });
+  };
+
   const setOverride = (idx: number, value: string) => {
     if (!config?.recipe) return;
     const fields = [...config.recipe.fields];
@@ -131,19 +189,51 @@ export default function App() {
     save({ recipe: { ...config.recipe, fields } });
   };
 
+  const handleTestField = async (title: string) => {
+    if (!config?.recipe) return;
+    const relatedFields = config.recipe.fields.filter(f => f.title === title && f.enabled);
+    if (relatedFields.length === 0) return;
+    
+    // Pick a random field from this question group for testing
+    const field = relatedFields[Math.floor(Math.random() * relatedFields.length)];
+    
+    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (tabs[0]?.id) {
+      await safeSend(tabs[0].id, { type: 'TEST_QUESTION', field });
+    }
+  };
+
   const handleExport = () => { if (config?.recipe) { navigator.clipboard.writeText(JSON.stringify(config.recipe, null, 2)); alert('Recipe copied!'); } };
-  const handleImport = () => { try { const r: FormRecipe = JSON.parse(importText); if (r?.fields) { save({ recipe: r, status: 'idle' }); setShowImport(false); setImportText(''); } } catch { alert('Invalid JSON'); } };
+  const handleImport = () => { try { const r: FormRecipe = JSON.parse(importText); if (r?.fields) { save({ recipe: r, status: 'idle' }); updateUIState({ showImport: false }); setImportText(''); } } catch { alert('Invalid JSON'); } };
+
+  const updateUIState = (updates: Partial<AutomationConfig['uiState']>) => {
+    save({ uiState: { ...config?.uiState, ...updates } });
+  };
 
   if (!config) return <div style={styles.loading}><RefreshCw size={28} className="spin" /><div>Initializing...</div></div>;
 
   const logs = config.logs || [];
-  const uniqueQuestions = config.recipe ? [...new Map(config.recipe.fields.map(f => [f.title, f])).values()] : [];
+  
+  const uniqueQuestions = config.recipe 
+    ? Array.from(new Set(config.recipe.fields.map(f => f.title)))
+        .map(title => config.recipe!.fields.find(f => f.title === title)!)
+        .sort((a, b) => {
+          const aMatch = a.title.match(/^(\d+)/);
+          const bMatch = b.title.match(/^(\d+)/);
+          if (aMatch && bMatch) return parseInt(aMatch[1]) - parseInt(bMatch[1]);
+          return a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: 'base' });
+        })
+    : [];
+  const activeTab = config.uiState?.activeTab || 'main';
+  const showRecipe = config.uiState?.showRecipe || false;
+  const showImport = config.uiState?.showImport || false;
+  const showLogs = config.uiState?.showLogs || false;
 
   return (
     <div style={styles.root}>
       <header style={styles.header}>
         <Database size={24} color="#0078d4" />
-        <h1 style={styles.h1}>Forms Automation</h1>
+        <h1 style={styles.h1}>FormPulse AI</h1>
         <span style={styles.version}>v1.0</span>
       </header>
 
@@ -172,121 +262,205 @@ export default function App() {
         </div>
       )}
 
-      {/* API Key */}
-      <section style={styles.card}>
-        <div style={styles.cardHeader}><h3 style={styles.cardTitle}><Key size={16} /> API Key</h3>{isApiKeySet && <span style={styles.greenBadge}>✓ Set</span>}</div>
-        <div style={styles.row}>
-          <input type="password" placeholder="Gemini API Key..." value={apiKey} onChange={e => setApiKey(e.target.value)} style={styles.input} />
-          <button onClick={handleSaveKey} style={styles.primaryBtn}>Save</button>
+      <div style={styles.tabs}>
+        <button onClick={() => updateUIState({ activeTab: 'main' })} style={{ ...styles.tabBtn, ...(activeTab === 'main' ? styles.tabBtnActive : {}) }}>Main</button>
+        <button onClick={() => updateUIState({ activeTab: 'settings' })} style={{ ...styles.tabBtn, ...(activeTab === 'settings' ? styles.tabBtnActive : {}) }}>Settings</button>
+      </div>
+
+      {activeTab === 'settings' ? (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          {/* API Key */}
+          <section style={styles.card}>
+            <div style={styles.cardHeader}><h3 style={styles.cardTitle}><Key size={16} /> API Key</h3>{isApiKeySet && <span style={styles.greenBadge}>✓ Set</span>}</div>
+            <div style={styles.row}>
+              <input type="password" placeholder="Gemini API Key..." value={apiKey} onChange={e => setApiKey(e.target.value)} style={styles.input} />
+              <button onClick={handleSaveKey} style={styles.primaryBtn}>Save</button>
+            </div>
+          </section>
+          
+          {/* Timing Settings */}
+          <section style={styles.card}>
+            <div style={styles.cardHeader}><h3 style={styles.cardTitle}>Automation Speed</h3></div>
+            <div style={{ ...styles.row, marginBottom: 8 }}>
+              <label style={{ ...styles.small, width: 100 }}>Min Delay (ms):</label>
+              <input type="number" min={0} value={config.minDelayMs ?? 400} onChange={e => save({ minDelayMs: parseInt(e.target.value) || 0 })} style={styles.input} />
+            </div>
+            <div style={styles.row}>
+              <label style={{ ...styles.small, width: 100 }}>Max Delay (ms):</label>
+              <input type="number" min={0} value={config.maxDelayMs ?? 1200} onChange={e => save({ maxDelayMs: parseInt(e.target.value) || 0 })} style={styles.input} />
+            </div>
+            <div style={{ ...styles.small, marginTop: 8, color: '#666' }}>Random delay between each field interaction to simulate human behavior.</div>
+          </section>
         </div>
-      </section>
+      ) : (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          {/* Form Scanning */}
+          <section style={styles.card}>
+            <div style={styles.cardHeader}>
+              <h3 style={styles.cardTitle}><Scan size={16} /> Form Analysis</h3>
+              <div style={styles.row}>
+                <button onClick={() => updateUIState({ showImport: !showImport })} style={styles.iconBtn}><Upload size={16} /></button>
+                {config.recipe && (
+                  <>
+                    <button onClick={handleExport} style={styles.iconBtn}><Download size={16} /></button>
+                    <button onClick={handleClearRecipe} style={{ ...styles.iconBtn, color: '#d13438' }}><RefreshCw size={16} /></button>
+                  </>
+                )}
+              </div>
+            </div>
 
-      {/* Entropy */}
-      <section style={{ ...styles.card, ...(isEntropyCharged ? styles.chargedCard : {}) }}>
-        <h3 style={styles.cardTitle}><MousePointer2 size={16} /> Entropy</h3>
-        {isCharging ? (
-          <div style={styles.entropyZone}><div style={styles.countdownNum}>{countdown}s</div><div style={styles.small}>Move your mouse around!</div></div>
-        ) : (
-          <button onClick={handleStartEntropy} disabled={isEntropyCharged} style={{ ...styles.fullBtn, background: isEntropyCharged ? '#107c41' : '#ffb900', color: isEntropyCharged ? '#fff' : '#323130' }}>
-            {isEntropyCharged ? '✓ Charged' : 'Charge Entropy'}
-          </button>
-        )}
-      </section>
+            {showImport && (
+              <div style={{ marginBottom: 12 }}>
+                <textarea placeholder="Paste recipe JSON..." value={importText} onChange={e => setImportText(e.target.value)} style={styles.textarea} />
+                <button onClick={handleImport} style={{ ...styles.fullBtn, background: '#0078d4', color: '#fff' }}>Import</button>
+              </div>
+            )}
 
-      {/* Form Scanning */}
-      <section style={styles.card}>
-        <div style={styles.cardHeader}>
-          <h3 style={styles.cardTitle}><Scan size={16} /> Form Analysis</h3>
-          <div style={styles.row}>
-            <button onClick={() => setShowImport(!showImport)} style={styles.iconBtn}><Upload size={16} /></button>
-            {config.recipe && <button onClick={handleExport} style={styles.iconBtn}><Download size={16} /></button>}
-          </div>
-        </div>
+            <div style={{ display: 'flex', gap: 8, marginBottom: 4 }}>
+              <button onClick={handleScanForm} disabled={scanning || isRunning} title="Instantly scan entire form DOM" style={{ ...styles.fullBtn, background: '#0078d4', color: '#fff', flex: 2 }}>
+                {scanning ? <><RefreshCw size={14} className="spin" /> Scanning...</> : <><Scan size={14} /> Auto Scan</>}
+              </button>
+              {config.status === 'recording' ? (
+                <button onClick={handleStopRecording} style={{ ...styles.fullBtn, background: '#d13438', color: '#fff', flex: 1 }}>Stop Record</button>
+              ) : (
+                <button onClick={handleStartRecording} disabled={isRunning} title="Record clicks manually" style={{ ...styles.fullBtn, flex: 1 }}>Record</button>
+              )}
+            </div>
+            <div style={{ ...styles.small, marginBottom: 8, textAlign: 'center' }}>Auto Scan finds all questions instantly. Record captures your manual clicks.</div>
 
-        {showImport && (
-          <div style={{ marginBottom: 12 }}>
-            <textarea placeholder="Paste recipe JSON..." value={importText} onChange={e => setImportText(e.target.value)} style={styles.textarea} />
-            <button onClick={handleImport} style={{ ...styles.fullBtn, background: '#0078d4', color: '#fff' }}>Import</button>
-          </div>
-        )}
+            {config.recipe && <div style={styles.fieldSummary}>
+              <span style={{ color: '#107c41' }}>✓ {uniqueQuestions.length} questions mapped</span>
+              <button onClick={() => updateUIState({ showRecipe: !showRecipe })} style={styles.linkBtn}>{showRecipe ? <><ChevronUp size={14}/> Hide</> : <><ChevronDown size={14}/> View</>}</button>
+            </div>}
 
-        <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
-          <button onClick={handleScanForm} disabled={scanning || isRunning} style={{ ...styles.fullBtn, background: '#0078d4', color: '#fff', flex: 2 }}>
-            {scanning ? <><RefreshCw size={14} className="spin" /> Scanning...</> : <><Scan size={14} /> Auto Scan</>}
-          </button>
-          {config.status === 'recording' ? (
-            <button onClick={handleStopRecording} style={{ ...styles.fullBtn, background: '#d13438', color: '#fff', flex: 1 }}>Stop Record</button>
-          ) : (
-            <button onClick={handleStartRecording} disabled={isRunning} style={{ ...styles.fullBtn, flex: 1 }}>Record</button>
+            {/* Question Listing */}
+            {showRecipe && config.recipe && (
+              <div style={styles.questionList}>
+                {uniqueQuestions.map((f, i) => {
+                  const badge = TYPE_BADGES[f.type] || { label: f.type, color: '#666' };
+                  const realIdx = config.recipe!.fields.indexOf(f);
+                  return (
+                    <div key={i} style={styles.questionItem}>
+                      <div style={styles.questionHeader}>
+                        <span style={{ ...styles.typeBadge, background: badge.color }}>{badge.label}</span>
+                        <span style={styles.questionTitle}>{f.title}</span>
+                        {f.required && <span style={styles.requiredStar}>*</span>}
+                      </div>
+                      {f.options && f.options.length > 0 && <div style={styles.optionsList}>Options: {[...new Set(f.options)].join(', ')}</div>}
+                      <div style={styles.questionControls}>
+                        <button onClick={() => toggleField(realIdx, 'enabled')} style={{ ...styles.toggleBtn, opacity: f.enabled ? 1 : 0.4 }}>
+                          {f.enabled ? <Eye size={13}/> : <EyeOff size={13}/>} {f.enabled ? 'On' : 'Off'}
+                        </button>
+                        {(f.type === 'text' || f.type === 'textarea') && (
+                          <button onClick={() => toggleField(realIdx, 'useAI')} style={{ ...styles.toggleBtn, color: f.useAI ? '#5c2d91' : '#999' }}>
+                            <Sparkles size={13}/> AI {f.useAI ? 'On' : 'Off'}
+                          </button>
+                        )}
+                        <button onClick={() => handleTestField(f.title)} style={styles.toggleBtn}>
+                          <Play size={13}/> Test
+                        </button>
+                        <button onClick={() => handleRemoveField(f.title)} style={{ ...styles.toggleBtn, color: '#d13438', marginLeft: 'auto' }}>
+                          <Trash2 size={13}/> Remove
+                        </button>
+                      </div>
+                      {f.enabled && (f.type === 'text' || f.type === 'textarea') && (
+                        <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
+                          <input placeholder="Manual override (fixed answer)" value={f.manualOverride || ''} onChange={e => setOverride(realIdx, e.target.value)}
+                            style={{ ...styles.input, fontSize: 11, flex: 2 }} />
+                          <input type="number" placeholder="Word limit" value={f.wordLimit || ''} onChange={e => {
+                            if (!config?.recipe) return;
+                            const fields = [...config.recipe.fields];
+                            fields[realIdx] = { ...fields[realIdx], wordLimit: parseInt(e.target.value) || undefined };
+                            save({ recipe: { ...config.recipe, fields } });
+                          }} style={{ ...styles.input, fontSize: 11, flex: 1, maxWidth: 80 }} />
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          {/* Run Control */}
+          <section style={styles.card}>
+            <div style={{ ...styles.row, marginBottom: 12 }}>
+              <label style={styles.small}>Submissions:</label>
+              <input type="number" min={1} max={1000} value={config.submissionsRequired} onChange={e => save({ submissionsRequired: parseInt(e.target.value) || 1 })} style={{ ...styles.input, width: 70 }} />
+            </div>
+            <button onClick={handleRun} disabled={!config.recipe || isRunning || !isEntropyCharged} style={{ ...styles.fullBtn, background: (!config.recipe || isRunning || !isEntropyCharged) ? '#e1e1e1' : '#107c41', color: '#fff', fontSize: 16, padding: '14px' }}>
+              <Play size={18} fill="currentColor" style={{ marginRight: 6 }} /> {isRunning ? 'Running...' : 'Start Automation'}
+            </button>
+          </section>
+
+          {/* Entropy */}
+          <section style={{ ...styles.card, ...(isEntropyCharged ? styles.chargedCard : {}), padding: 0, overflow: 'hidden' }}>
+            <div style={{ padding: '14px 14px 4px 14px' }}>
+              <h3 style={styles.cardTitle}><MousePointer2 size={16} /> Human Entropy Generator</h3>
+              <p style={{ ...styles.small, margin: '4px 0 10px 0' }}>Capture organic movement to seed the random data generator.</p>
+            </div>
+            
+            {isCharging ? (
+              <div style={styles.entropyLargeZone}>
+                <div style={styles.entropyVisualizer}>
+                  {/* Decorative particles to show activity */}
+                  {[...Array(5)].map((_, i) => (
+                    <div key={i} className="pulse" style={{ 
+                      position: 'absolute', 
+                      left: `${20 + i * 15}%`, 
+                      top: `${30 + (i % 3) * 20}%`,
+                      width: 4, height: 4, borderRadius: '50%', background: '#0078d4'
+                    }} />
+                  ))}
+                  <div style={styles.countdownNumLarge}>{countdown}%</div>
+                </div>
+                <div style={styles.progressBarLarge}>
+                  <div style={{ ...styles.progressFillLarge, width: `${countdown}%` }} />
+                </div>
+                <div style={{ ...styles.small, fontWeight: 600, color: '#0078d4' }}>
+                  Wiggle mouse & scroll active page!
+                </div>
+              </div>
+            ) : (
+              <div style={{ padding: 14 }}>
+                <button onClick={handleStartEntropy} style={{ 
+                  ...styles.fullBtn, 
+                  height: 80,
+                  fontSize: 16,
+                  flexDirection: 'column',
+                  background: isEntropyCharged ? '#107c41' : '#ffb900', 
+                  color: isEntropyCharged ? '#fff' : '#323130',
+                  border: 'none',
+                  boxShadow: '0 4px 12px rgba(0,0,0,0.1)'
+                }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
+                    {isEntropyCharged ? <><Database size={20} /> Entropy Charged</> : 'Start Charging'}
+                  </div>
+                  <div style={{ fontSize: 11, opacity: 0.8, marginTop: 4 }}>
+                    {isEntropyCharged ? 'Used for all random decisions' : 'Requires movement & scroll data'}
+                  </div>
+                </button>
+              </div>
+            )}
+          </section>
+
+          {/* Logs */}
+          {logs.length > 0 && (
+            <section style={styles.card}>
+              <div style={styles.cardHeader}>
+                <h3 style={styles.cardTitle}>Logs ({logs.length})</h3>
+                <button onClick={() => updateUIState({ showLogs: !showLogs })} style={styles.linkBtn}>{showLogs ? 'Hide' : 'Show'}</button>
+              </div>
+              {showLogs && <div style={styles.logPanel}>
+                {logs.slice(-50).reverse().map((l: LogEntry, i: number) => (
+                  <div key={i} style={{ ...styles.logEntry, color: l.level === 'error' ? '#d13438' : l.level === 'success' ? '#107c41' : l.level === 'warn' ? '#ca5010' : '#666' }}>
+                    <span style={styles.logTime}>{new Date(l.timestamp).toLocaleTimeString()}</span> {l.message}
+                  </div>
+                ))}
+              </div>}
+            </section>
           )}
         </div>
-
-        {config.recipe && <div style={styles.fieldSummary}>
-          <span style={{ color: '#107c41' }}>✓ {uniqueQuestions.length} questions mapped</span>
-          <button onClick={() => setShowRecipe(!showRecipe)} style={styles.linkBtn}>{showRecipe ? <><ChevronUp size={14}/> Hide</> : <><ChevronDown size={14}/> View</>}</button>
-        </div>}
-
-        {/* Question Listing */}
-        {showRecipe && config.recipe && (
-          <div style={styles.questionList}>
-            {uniqueQuestions.map((f, i) => {
-              const badge = TYPE_BADGES[f.type] || { label: f.type, color: '#666' };
-              const realIdx = config.recipe!.fields.indexOf(f);
-              return (
-                <div key={i} style={styles.questionItem}>
-                  <div style={styles.questionHeader}>
-                    <span style={{ ...styles.typeBadge, background: badge.color }}>{badge.label}</span>
-                    <span style={styles.questionTitle}>{f.title}</span>
-                    {f.required && <span style={styles.requiredStar}>*</span>}
-                  </div>
-                  {f.options && f.options.length > 0 && <div style={styles.optionsList}>Options: {[...new Set(f.options)].join(', ')}</div>}
-                  <div style={styles.questionControls}>
-                    <button onClick={() => toggleField(realIdx, 'enabled')} style={{ ...styles.toggleBtn, opacity: f.enabled ? 1 : 0.4 }}>
-                      {f.enabled ? <Eye size={13}/> : <EyeOff size={13}/>} {f.enabled ? 'On' : 'Off'}
-                    </button>
-                    {(f.type === 'text' || f.type === 'textarea') && (
-                      <button onClick={() => toggleField(realIdx, 'useAI')} style={{ ...styles.toggleBtn, color: f.useAI ? '#5c2d91' : '#999' }}>
-                        <Sparkles size={13}/> AI {f.useAI ? 'On' : 'Off'}
-                      </button>
-                    )}
-                  </div>
-                  {f.enabled && (f.type === 'text' || f.type === 'textarea') && (
-                    <input placeholder="Manual override (leave blank for auto)" value={f.manualOverride || ''} onChange={e => setOverride(realIdx, e.target.value)}
-                      style={{ ...styles.input, fontSize: 11, marginTop: 4 }} />
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </section>
-
-      {/* Run Control */}
-      <section style={styles.card}>
-        <div style={{ ...styles.row, marginBottom: 12 }}>
-          <label style={styles.small}>Submissions:</label>
-          <input type="number" min={1} max={1000} value={config.submissionsRequired} onChange={e => save({ submissionsRequired: parseInt(e.target.value) || 1 })} style={{ ...styles.input, width: 70 }} />
-        </div>
-        <button onClick={handleRun} disabled={!config.recipe || isRunning || !isEntropyCharged} style={{ ...styles.fullBtn, background: (!config.recipe || isRunning || !isEntropyCharged) ? '#e1e1e1' : '#107c41', color: '#fff', fontSize: 16, padding: '14px' }}>
-          <Play size={18} fill="currentColor" style={{ marginRight: 6 }} /> {isRunning ? 'Running...' : 'Start Automation'}
-        </button>
-      </section>
-
-      {/* Logs */}
-      {logs.length > 0 && (
-        <section style={styles.card}>
-          <div style={styles.cardHeader}>
-            <h3 style={styles.cardTitle}>Logs ({logs.length})</h3>
-            <button onClick={() => setShowLogs(!showLogs)} style={styles.linkBtn}>{showLogs ? 'Hide' : 'Show'}</button>
-          </div>
-          {showLogs && <div style={styles.logPanel}>
-            {logs.slice(-50).reverse().map((l: LogEntry, i: number) => (
-              <div key={i} style={{ ...styles.logEntry, color: l.level === 'error' ? '#d13438' : l.level === 'success' ? '#107c41' : l.level === 'warn' ? '#ca5010' : '#666' }}>
-                <span style={styles.logTime}>{new Date(l.timestamp).toLocaleTimeString()}</span> {l.message}
-              </div>
-            ))}
-          </div>}
-        </section>
       )}
     </div>
   );
@@ -336,4 +510,12 @@ const styles: Record<string, React.CSSProperties> = {
   logPanel: { maxHeight: 150, overflowY: 'auto', background: '#1e1e1e', borderRadius: 6, padding: 8, fontFamily: 'Consolas, monospace' },
   logEntry: { fontSize: 10, marginBottom: 2, lineHeight: 1.4 },
   logTime: { color: '#555', marginRight: 6 },
+  tabs: { display: 'flex', borderBottom: '1px solid #ddd', marginBottom: 10 },
+  tabBtn: { flex: 1, padding: 8, background: 'none', border: 'none', borderBottom: '2px solid transparent', cursor: 'pointer', fontWeight: 600, color: '#666' },
+  tabBtnActive: { color: '#0078d4', borderBottomColor: '#0078d4' },
+  entropyLargeZone: { background: '#f0f4ff', padding: 20, textAlign: 'center', display: 'flex', flexDirection: 'column', gap: 15, alignItems: 'center' },
+  entropyVisualizer: { width: '100%', height: 60, position: 'relative', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'rgba(0,120,212,0.05)', borderRadius: 8 },
+  countdownNumLarge: { fontSize: 32, fontWeight: 800, color: '#0078d4', zIndex: 1 },
+  progressBarLarge: { width: '100%', height: 10, background: '#e1e1e1', borderRadius: 5, overflow: 'hidden' },
+  progressFillLarge: { height: '100%', background: 'linear-gradient(90deg, #0078d4, #00c6ff)', transition: 'width 0.2s ease-out' },
 };
