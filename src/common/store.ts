@@ -77,14 +77,14 @@ export const defaultConfig: AutomationConfig = {
   minDelayMs: 400,
   maxDelayMs: 1200,
   disableEntropy: false,
-  modelName: 'gemma-4-31b-it',
+  modelName: 'gemini-flash-latest',
 };
 
 export const loadConfig = async (): Promise<AutomationConfig> => {
   try {
     const storage = getStorageArea();
     const data = await storage.get('config');
-    if (data && data.config) return { ...defaultConfig, ...data.config } as AutomationConfig;
+    if (data && data.config) return { ...defaultConfig, ...(data.config as any) } as AutomationConfig;
   } catch (e) {
     console.error('Error loading config from storage:', e);
   }

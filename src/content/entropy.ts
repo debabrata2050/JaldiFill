@@ -10,23 +10,23 @@ export class EntropyCollector {
   private lastTime = 0;
   private lastX = 0;
   private lastY = 0;
-  private collectionDuration = 7000; // 7 seconds
-  private collectionStartTime = 0;
+  private totalDistance = 0;       // cumulative px traveled
+  private requiredDistance = 2000; // px needed to fully charge
 
   start() {
     this.isCollecting = true;
     this.timingBuffer = [];
     this.coordBuffer = [];
     this.velocityBuffer = [];
+    this.totalDistance = 0;
     this.lastTime = performance.now();
     this.lastX = 0;
     this.lastY = 0;
-    this.collectionStartTime = Date.now();
 
     document.addEventListener('mousemove', this.handleMouseMove);
     document.addEventListener('keydown', this.handleKeyDown);
     document.addEventListener('wheel', this.handleWheel, { passive: true });
-    console.log('[Entropy] Collection started');
+    console.log('[Entropy] Collection started (movement-based)');
   }
 
   stop() {
@@ -34,13 +34,16 @@ export class EntropyCollector {
     document.removeEventListener('mousemove', this.handleMouseMove);
     document.removeEventListener('keydown', this.handleKeyDown);
     document.removeEventListener('wheel', this.handleWheel);
-    console.log(`[Entropy] Collection stopped. Samples: timing=${this.timingBuffer.length}, coords=${this.coordBuffer.length}, velocity=${this.velocityBuffer.length}`);
+    console.log(`[Entropy] Collection stopped. Distance: ${Math.round(this.totalDistance)}px, Samples: timing=${this.timingBuffer.length}, coords=${this.coordBuffer.length}`);
   }
 
   getProgress(): number {
     if (!this.isCollecting) return 0;
-    const elapsed = Date.now() - this.collectionStartTime;
-    return Math.min(100, Math.floor((elapsed / this.collectionDuration) * 100));
+    return Math.min(100, Math.floor((this.totalDistance / this.requiredDistance) * 100));
+  }
+
+  isComplete(): boolean {
+    return this.totalDistance >= this.requiredDistance;
   }
 
   private handleMouseMove = (e: MouseEvent) => {
@@ -58,11 +61,12 @@ export class EntropyCollector {
     // Capture coordinates
     this.coordBuffer.push({ x: e.clientX, y: e.clientY });
 
-    // Capture velocity (distance / time)
+    // Capture velocity (distance / time) and accumulate total distance
     if (this.lastX !== 0 || this.lastY !== 0) {
       const dx = e.clientX - this.lastX;
       const dy = e.clientY - this.lastY;
       const distance = Math.sqrt(dx * dx + dy * dy);
+      this.totalDistance += distance;
       const velocity = delta > 0 ? distance / delta : 0;
       this.velocityBuffer.push(velocity);
     }

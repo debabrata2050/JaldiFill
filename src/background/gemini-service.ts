@@ -50,45 +50,101 @@ export class GeminiService {
   static async clearKey(): Promise<void> {
     await chrome.storage.local.remove(COOKIE_NAME);
   }
-  
-  static async validateKey(): Promise<string> {
+
+  static async cleanupStorage(): Promise<{ removed: string[], duplicates: string[] }> {
+    const all = await chrome.storage.local.get(null);
+    const mainKey = all[COOKIE_NAME];
+    const removed: string[] = [];
+    const duplicates: string[] = [];
+
+    const suspiciousKeys = ['API_KEY', 'GOOGLE_API_KEY', 'GEMINI_KEY', 'key'];
+
+    for (const key of Object.keys(all)) {
+      if (suspiciousKeys.includes(key) || (key !== COOKIE_NAME && key.toLowerCase().includes('api_key'))) {
+        if (all[key] === mainKey) {
+          await chrome.storage.local.remove(key);
+          removed.push(key);
+        } else {
+          duplicates.push(key);
+        }
+      }
+    }
+    return { removed, duplicates };
+  }
+
+  static async validateKey(testPrompt?: string): Promise<string> {
     const key = await this.getKey();
     if (!key) throw new Error('No API key configured');
 
-    const prompt = 'Write a short sentence about why data diversity is important in AI.';
     const config = await loadConfig();
-    const model = config.modelName || 'gemma-4-31b-it';
-    const response = await fetch(
-      `${COOKIE_URL}/v1beta/models/${model}:generateContent?key=${key}`,
-      {
+    const prompt = testPrompt || config.testPrompt || 'Just say Cheese';
+    const model = config.modelName || 'gemini-flash-latest';
+    const url = `${COOKIE_URL}/v1beta/models/${model}:generateContent?key=${encodeURIComponent(key)}`;
+    console.log(`[Gemini] Validating — Model: ${model}, Prompt: "${prompt}"`);
+    console.log(`[Gemini] Full URL: ${url.replace(key, '***')}`);
+    
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 15000);
+
+    try {
+      const response = await fetch(url, {
         method: 'POST',
-        headers: { 
-          'Content-Type': 'application/json',
-          'X-goog-api-key': key
-        },
+        signal: controller.signal,
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           contents: [{ parts: [{ text: prompt }] }],
           generationConfig: { maxOutputTokens: 50 },
         }),
-      }
-    );
+      });
+      clearTimeout(timeoutId);
 
-    if (!response.ok) {
-      const errorData = await response.json().catch(() => ({}));
-      const apiMsg = errorData.error?.message || 'Unknown error';
-      const status = response.status;
-      
-      if (status === 404) {
-        throw new Error(`Model "${model}" not found. Please check the model name.`);
+      if (!response.ok) {
+        const errorBody = await response.text().catch(() => 'No error body');
+        console.error(`[Gemini] API Error ${response.status}:`, errorBody);
+        
+        let apiMsg = 'Unknown error';
+        try {
+          const errorData = JSON.parse(errorBody);
+          apiMsg = errorData.error?.message || apiMsg;
+        } catch {
+          apiMsg = errorBody.substring(0, 200);
+        }
+
+        if (response.status === 400) {
+          throw new Error(`Bad Request (400): ${apiMsg}`);
+        }
+        if (response.status === 403) {
+          throw new Error(`Forbidden (403): Key may have API restrictions. ${apiMsg}`);
+        }
+        if (response.status === 404) {
+          throw new Error(`Model "${model}" not found (404). Try "gemini-flash-latest" or "gemini-2.0-flash".`);
+        }
+        if (response.status === 429) {
+          throw new Error(`Rate limited (429). Wait a moment and try again.`);
+        }
+        throw new Error(`API Error ${response.status}: ${apiMsg}`);
       }
-      if (status === 400 && apiMsg.toLowerCase().includes('key')) {
-        throw new Error('Invalid API key. Please check your key in settings.');
+
+      const data = await response.json();
+      const resultText = data.candidates?.[0]?.content?.parts?.[0]?.text || '(empty response)';
+      console.log('[Gemini] Validation successful:', resultText.substring(0, 50));
+      return resultText;
+    } catch (fetchErr: any) {
+      clearTimeout(timeoutId);
+      if (fetchErr.name === 'AbortError') {
+        throw new Error('Request timed out after 15s. Check your network connection.');
       }
-      throw new Error(`API Error ${status}: ${apiMsg}`);
+      // Re-throw our own errors (from the !response.ok block)
+      if (fetchErr.message.startsWith('Bad Request') || 
+          fetchErr.message.startsWith('Forbidden') || 
+          fetchErr.message.startsWith('Model') ||
+          fetchErr.message.startsWith('Rate limited') ||
+          fetchErr.message.startsWith('API Error')) {
+        throw fetchErr;
+      }
+      console.error('[Gemini] Fetch error during validation:', fetchErr);
+      throw new Error(`Network error: ${fetchErr.message}`);
     }
-
-    const data = await response.json();
-    return data.candidates?.[0]?.content?.parts?.[0]?.text || '';
   }
 
   // ─── Queue Status ────────────────────────────────────────────────────
@@ -159,24 +215,26 @@ export class GeminiService {
 
     try {
       const config = await loadConfig();
-      const model = config.modelName || 'gemma-4-31b-it';
+      const model = config.modelName || 'gemini-flash-latest';
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 20000); // 20s timeout for generation
+
       const response = await fetch(
-        `${COOKIE_URL}/v1beta/models/${model}:generateContent?key=${key}`,
+        `${COOKIE_URL}/v1beta/models/${model}:generateContent?key=${encodeURIComponent(key)}`,
         {
           method: 'POST',
-          headers: { 
-            'Content-Type': 'application/json',
-            'X-goog-api-key': key
-          },
+          signal: controller.signal,
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             contents: [{ parts: [{ text: item.prompt }] }],
             generationConfig: {
-              temperature: 0.8 + Math.random() * 0.4, // Vary temperature 0.8-1.2
+              temperature: 0.8 + Math.random() * 0.4,
               maxOutputTokens: 200,
             },
           }),
         }
       );
+      clearTimeout(timeoutId);
 
       if (response.status === 429) {
         throw new Error('RESOURCE_EXHAUSTED');

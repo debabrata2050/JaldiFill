@@ -419,7 +419,7 @@ async function runAutomationLoop(recipe: FormRecipe, totalSubmissions: number, m
 
     // Report progress directly to storage
     await updateProgress({
-      currentSubmission: submissionNum,
+      currentSubmission: successCount + failureCount,
       successCount,
       failureCount,
       status: 'filling',
@@ -460,7 +460,20 @@ async function runAutomationLoop(recipe: FormRecipe, totalSubmissions: number, m
         if (nextBtn && (!submitBtn || nextBtn.offsetParent !== null)) {
           log('info', 'Multi-step: Clicking Next...');
           await Humanizer.simulateMouseClick(nextBtn);
-          await waitMs(fastMode ? 800 : 2000);
+          await waitMs(1000); // Wait for validation to trigger
+
+          // CHECK FOR ERRORS
+          const errors = await detectErrors();
+          if (errors.length > 0) {
+            log('warn', `Validation errors found: ${errors.join(', ')}`);
+            log('info', 'Attempting emergency refill of missed fields...');
+            await fillForm(recipe, minDelay, maxDelay);
+            await waitMs(500);
+            await Humanizer.simulateMouseClick(nextBtn);
+            await waitMs(fastMode ? 800 : 2000);
+          } else {
+            await waitMs(fastMode ? 800 : 2000);
+          }
           await waitForFormReady();
         } else {
           pageComplete = true;
@@ -472,7 +485,7 @@ async function runAutomationLoop(recipe: FormRecipe, totalSubmissions: number, m
       // Final Submit
       log('info', 'Clicking Submit...');
       await updateProgress({
-        currentSubmission: submissionNum,
+        currentSubmission: successCount + failureCount,
         successCount,
         failureCount,
         status: 'submitting',
@@ -480,11 +493,22 @@ async function runAutomationLoop(recipe: FormRecipe, totalSubmissions: number, m
 
       const submitted = await Humanizer.findAndClickSubmit();
       if (submitted) {
-        successCount++;
-        log('success', `Submission ${submissionNum} completed`);
+        // Wait a moment for validation errors to potentially appear
+        await waitMs(1500);
+        const errors = await detectErrors();
+        
+        if (errors.length > 0) {
+          log('error', `Submission failed due to validation: ${errors.join(' | ')}`);
+          failureCount++;
+          // Optional: Try one emergency refill pass and click submit again?
+          // For now, we'll just log it as a failure to avoid infinite loops
+        } else {
+          successCount++;
+          log('success', `Submission ${submissionNum} completed`);
+        }
 
         await updateProgress({
-          currentSubmission: submissionNum,
+          currentSubmission: successCount + failureCount,
           successCount,
           failureCount,
           status: 'waiting',
@@ -512,11 +536,23 @@ async function runAutomationLoop(recipe: FormRecipe, totalSubmissions: number, m
       } else {
         failureCount++;
         log('error', `Submit button not found for submission ${submissionNum}`);
+        await updateProgress({
+          currentSubmission: successCount + failureCount,
+          successCount,
+          failureCount,
+          status: 'waiting',
+        });
       }
 
     } catch (err: any) {
       failureCount++;
       log('error', `Submission ${submissionNum} failed: ${err.message}`);
+      await updateProgress({
+        currentSubmission: successCount + failureCount,
+        successCount,
+        failureCount,
+        status: 'waiting',
+      });
 
       // Try to recover
       if (submissionNum < totalSubmissions && !automationStopped) {
@@ -610,4 +646,45 @@ async function waitForFormReady(maxWait = 15000): Promise<void> {
     await Humanizer.sleep(200, 300); // Faster poll
   }
   log('warn', 'Form took too long to load — proceeding anyway');
+}
+/**
+ * Detect validation errors on the current page.
+ */
+async function detectErrors(): Promise<string[]> {
+  const errors: string[] = [];
+  
+  // 1. Question-level errors (missing required, etc)
+  const questionErrors = document.querySelectorAll('[data-automation-id="validationError"], .office-form-question-error');
+  questionErrors.forEach(el => {
+    const text = el.textContent?.trim();
+    if (text) {
+      // Find parent question title to give better context
+      const container = el.closest('[data-automation-id="questionItem"], .office-form-question');
+      const titleEl = container?.querySelector('[data-automation-id="questionTitle"], .office-form-question-title, span[role="heading"]');
+      const title = titleEl?.textContent?.trim().replace(/^\d+\.\s*/, '').replace(/\*$/, '').trim() || 'Question';
+      errors.push(`${title}: ${text}`);
+    }
+  });
+
+  // 2. Global submit error block
+  const globalError = document.querySelector('[data-automation-id="submitError"], .office-form-bottom-error');
+  if (globalError) {
+    const text = globalError.textContent?.trim();
+    if (text && !errors.some(e => text.includes(e.split(': ')[1]))) {
+      errors.push(`Global Error: ${text}`);
+    }
+  }
+
+  // 3. Fallback: check for elements with red color or alert roles that might be errors
+  if (errors.length === 0) {
+    const alerts = document.querySelectorAll('[role="alert"]');
+    alerts.forEach(al => {
+      const text = al.textContent?.trim();
+      if (text && (text.includes('required') || text.includes('must be') || text.includes('error'))) {
+        errors.push(`Alert: ${text}`);
+      }
+    });
+  }
+
+  return errors;
 }
