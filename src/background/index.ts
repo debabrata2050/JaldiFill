@@ -35,6 +35,15 @@ chrome.runtime.onMessage.addListener((message: any, _sender: chrome.runtime.Mess
           const key = await GeminiService.getKey();
           sendResponse({ isSet: !!key });
           break;
+          
+        case 'VALIDATE_API_KEY':
+          try {
+            const validationText = await GeminiService.validateKey();
+            sendResponse({ success: true, text: validationText });
+          } catch (err: any) {
+            sendResponse({ success: false, error: err.message });
+          }
+          break;
 
         case 'QUEUE_STATUS':
           const status = GeminiService.getQueueStatus();

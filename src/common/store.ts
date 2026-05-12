@@ -18,6 +18,9 @@ export interface AutomationConfig {
   };
   minDelayMs?: number;
   maxDelayMs?: number;
+  disableEntropy?: boolean;
+  modelName?: string;
+  testPrompt?: string;
 }
 
 export interface FormRecipe {
@@ -73,6 +76,8 @@ export const defaultConfig: AutomationConfig = {
   },
   minDelayMs: 400,
   maxDelayMs: 1200,
+  disableEntropy: false,
+  modelName: 'gemma-4-31b-it',
 };
 
 export const loadConfig = async (): Promise<AutomationConfig> => {

@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
 import { Play, RefreshCw, Key, Database, MousePointer2, Download, Upload, AlertTriangle, StopCircle, Scan, Eye, EyeOff, Sparkles, ChevronDown, ChevronUp, Trash2 } from 'lucide-react';
 import type { AutomationConfig, FormRecipe, LogEntry } from '../common/store';
+import { defaultConfig } from '../common/store';
 
 const TYPE_BADGES: Record<string, { label: string; color: string }> = {
   text: { label: 'Text', color: '#0078d4' },
@@ -24,6 +25,10 @@ export default function App() {
   const [importText, setImportText] = useState('');
   const [connError, setConnError] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
+  const [isCheckingKey, setIsCheckingKey] = useState(false);
+  const [validationText, setValidationText] = useState<string | null>(null);
+  const [testingField, setTestingField] = useState<string | null>(null);
+  const [maskedKey, setMaskedKey] = useState<string | null>(null);
 
   const isEntropyCharged = config?.isEntropyCharged || false;
   const isRunning = config?.status === 'filling' || config?.status === 'submitting' || config?.status === 'waiting';
@@ -42,21 +47,37 @@ export default function App() {
 
   useEffect(() => {
     const fetchInitial = async () => {
-      // 1. Try background first (for consistent state)
-      chrome.runtime.sendMessage({ type: 'GET_CONFIG' }, (r: any) => {
-        if (!chrome.runtime.lastError && r && !r.error) {
-          setConfig(r);
+      console.log('[Sidepanel] Loading config directly from storage...');
+      
+      // Load config directly from chrome.storage.local — no background needed
+      try {
+        const data = await chrome.storage.local.get('config');
+        if (data && data.config) {
+          setConfig({ ...defaultConfig, ...data.config });
+          console.log('[Sidepanel] Config loaded from storage');
         } else {
-          // 2. Fallback to direct storage if background is sleeping
-          import('../common/store').then(({ loadConfig }) => {
-            loadConfig().then(setConfig);
-          });
+          console.log('[Sidepanel] No saved config, using defaults');
+          setConfig(defaultConfig);
         }
-      });
+      } catch (e) {
+        console.error('[Sidepanel] Storage read error:', e);
+        setConfig(defaultConfig);
+      }
 
-      chrome.runtime.sendMessage({ type: 'CHECK_KEY' }, (r: any) => { 
-        if (!chrome.runtime.lastError && r?.isSet) setIsApiKeySet(true); 
-      });
+      // Check API key directly from chrome.storage.local
+      try {
+        const keyData = await chrome.storage.local.get('GEMINI_API_KEY');
+        const k = keyData.GEMINI_API_KEY;
+        if (typeof k === 'string' && k.length > 0) {
+          setIsApiKeySet(true);
+          setMaskedKey('***' + k.slice(-4));
+        } else {
+          setIsApiKeySet(false);
+          setMaskedKey(null);
+        }
+      } catch {
+        setIsApiKeySet(false);
+      }
     };
 
     fetchInitial();
@@ -65,6 +86,16 @@ export default function App() {
     const listener = (changes: { [key: string]: chrome.storage.StorageChange }) => {
       if (changes.config) {
         setConfig(changes.config.newValue as AutomationConfig);
+      }
+      if (changes.GEMINI_API_KEY) {
+        const newKey = changes.GEMINI_API_KEY.newValue;
+        if (typeof newKey === 'string' && newKey.length > 0) {
+          setIsApiKeySet(true);
+          setMaskedKey('***' + newKey.slice(-4));
+        } else {
+          setIsApiKeySet(false);
+          setMaskedKey(null);
+        }
       }
     };
     chrome.storage.onChanged.addListener(listener);
@@ -90,11 +121,96 @@ export default function App() {
     });
   }, []);
 
-  const save = (c: Partial<AutomationConfig>) => {
-    chrome.runtime.sendMessage({ type: 'SAVE_CONFIG', config: c }, () => setConfig(p => p ? { ...p, ...c } : null));
+  // Save config directly to chrome.storage.local — no background needed
+  const save = async (c: Partial<AutomationConfig>) => {
+    try {
+      const data = await chrome.storage.local.get('config');
+      const current = data?.config || {};
+      const merged = { ...defaultConfig, ...current, ...c };
+      await chrome.storage.local.set({ config: merged });
+      setConfig(merged);
+    } catch (e) {
+      console.error('[Sidepanel] Save error:', e);
+    }
   };
 
-  const handleSaveKey = () => { if (!apiKey.trim()) return; chrome.runtime.sendMessage({ type: 'SET_API_KEY', key: apiKey }, () => { setIsApiKeySet(true); setApiKey(''); }); };
+  // Save API key directly to chrome.storage.local
+  const handleSaveKey = async () => {
+    if (!apiKey.trim()) return;
+    try {
+      await chrome.storage.local.set({ GEMINI_API_KEY: apiKey.trim() });
+      setIsApiKeySet(true);
+      setMaskedKey('***' + apiKey.trim().slice(-4));
+      setApiKey('');
+      setValidationText(null);
+    } catch (e) {
+      console.error('[Sidepanel] Failed to save API key:', e);
+    }
+  };
+
+  const handleDeleteKey = async () => {
+    try {
+      await chrome.storage.local.remove('GEMINI_API_KEY');
+      setIsApiKeySet(false);
+      setMaskedKey(null);
+      setValidationText(null);
+    } catch (e) {
+      console.error('[Sidepanel] Failed to delete API key:', e);
+    }
+  };
+
+  const handleValidateKey = async () => {
+    setIsCheckingKey(true);
+    setValidationText(null);
+    try {
+      // Read key and model directly from storage
+      const keyData = await chrome.storage.local.get('GEMINI_API_KEY');
+      const key = keyData.GEMINI_API_KEY as string | undefined;
+      if (!key) {
+        setValidationText('Error: No API key saved. Please paste your key and click Save first.');
+        setIsCheckingKey(false);
+        return;
+      }
+
+      const configData = await chrome.storage.local.get('config') as { config?: AutomationConfig };
+      const model = configData?.config?.modelName || 'gemma-4-31b-it';
+      const prompt = configData?.config?.testPrompt || 'Write a short sentence about why data diversity is important in AI.';
+
+      const response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`,
+        {
+          method: 'POST',
+          headers: { 
+            'Content-Type': 'application/json',
+            'X-goog-api-key': key
+          },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: { maxOutputTokens: 50 },
+          }),
+        }
+      );
+
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({}));
+        const apiMsg = errorData.error?.message || 'Unknown error';
+        if (response.status === 404) {
+          setValidationText(`Error: Model "${model}" not found. Try changing the model name in settings (e.g. "gemini-1.5-flash").`);
+        } else {
+          setValidationText(`Error: API ${response.status} - ${apiMsg}`);
+        }
+        setIsCheckingKey(false);
+        return;
+      }
+
+      const data = await response.json();
+      const text = data.candidates?.[0]?.content?.parts?.[0]?.text || 'Success! (No text returned)';
+      setValidationText(text);
+    } catch (e: any) {
+      setValidationText('Error: ' + (e.message || 'Network request failed'));
+    }
+    setIsCheckingKey(false);
+  };
 
   const handleScanForm = async () => {
     const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -149,7 +265,9 @@ export default function App() {
   };
 
   const handleRun = async () => {
-    if (!isEntropyCharged || !config?.recipe) return;
+    if (!config?.recipe) return;
+    const canSkipEntropy = config.disableEntropy || isEntropyCharged;
+    if (!canSkipEntropy) return;
     const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
     if (tabs[0]?.id) {
       save({ status: 'filling', currentSubmission: 0, successCount: 0, failureCount: 0, logs: [] });
@@ -157,8 +275,9 @@ export default function App() {
         type: 'RUN_AUTOMATION', 
         recipe: config.recipe, 
         totalSubmissions: config.submissionsRequired,
-        minDelay: config.minDelayMs,
-        maxDelay: config.maxDelayMs
+        minDelay: config.disableEntropy ? 50 : (config.minDelayMs || 400),
+        maxDelay: config.disableEntropy ? 150 : (config.maxDelayMs || 1200),
+        disableEntropy: config.disableEntropy || false,
       });
     }
   };
@@ -194,17 +313,30 @@ export default function App() {
     const relatedFields = config.recipe.fields.filter(f => f.title === title && f.enabled);
     if (relatedFields.length === 0) return;
     
-    // Pick a random field from this question group for testing
     const field = relatedFields[Math.floor(Math.random() * relatedFields.length)];
     
+    setTestingField(title);
     const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
     if (tabs[0]?.id) {
-      await safeSend(tabs[0].id, { type: 'TEST_QUESTION', field });
+      await safeSend(tabs[0].id, { type: 'TEST_QUESTION', field, disableEntropy: config.disableEntropy });
     }
+    setTestingField(null);
   };
 
   const handleExport = () => { if (config?.recipe) { navigator.clipboard.writeText(JSON.stringify(config.recipe, null, 2)); alert('Recipe copied!'); } };
-  const handleImport = () => { try { const r: FormRecipe = JSON.parse(importText); if (r?.fields) { save({ recipe: r, status: 'idle' }); updateUIState({ showImport: false }); setImportText(''); } } catch { alert('Invalid JSON'); } };
+  const handleImport = async () => { 
+    try { 
+      const r: FormRecipe = JSON.parse(importText); 
+      if (r?.fields) { 
+        await save({ recipe: r, status: 'idle', uiState: { ...config?.uiState, showImport: false } }); 
+        setImportText(''); 
+      } else {
+        alert('Invalid recipe: no fields found');
+      }
+    } catch { 
+      alert('Invalid JSON'); 
+    } 
+  };
 
   const updateUIState = (updates: Partial<AutomationConfig['uiState']>) => {
     save({ uiState: { ...config?.uiState, ...updates } });
@@ -271,26 +403,120 @@ export default function App() {
         <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           {/* API Key */}
           <section style={styles.card}>
-            <div style={styles.cardHeader}><h3 style={styles.cardTitle}><Key size={16} /> API Key</h3>{isApiKeySet && <span style={styles.greenBadge}>✓ Set</span>}</div>
-            <div style={styles.row}>
-              <input type="password" placeholder="Gemini API Key..." value={apiKey} onChange={e => setApiKey(e.target.value)} style={styles.input} />
+            <div style={styles.cardHeader}>
+              <h3 style={styles.cardTitle}><Key size={16} /> API Configuration</h3>
+              {isApiKeySet ? <span style={styles.greenBadge}>✓ Present</span> : <span style={{ ...styles.greenBadge, color: '#d13438' }}>✗ Empty</span>}
+            </div>
+            
+            {isApiKeySet && maskedKey && (
+              <div style={{ ...styles.row, marginBottom: 10, background: '#f0fff4', padding: '6px 10px', borderRadius: 6, border: '1px solid #c6f6d5' }}>
+                <span style={{ fontSize: 12, fontFamily: 'monospace', flex: 1 }}>Saved: {maskedKey}</span>
+                <button onClick={handleDeleteKey} style={{ ...styles.toggleBtn, color: '#d13438', border: '1px solid #d13438' }}>
+                  <Trash2 size={12}/> Delete
+                </button>
+              </div>
+            )}
+            
+            <div style={{ ...styles.row, marginBottom: 12 }}>
+              <input type="password" placeholder="Paste Gemini API Key..." value={apiKey} onChange={e => setApiKey(e.target.value)} style={styles.input} />
               <button onClick={handleSaveKey} style={styles.primaryBtn}>Save</button>
             </div>
+            
+            <div style={{ marginBottom: 12 }}>
+              <label style={{ ...styles.small, display: 'block', marginBottom: 4 }}>Test Prompt:</label>
+              <input type="text" placeholder="Write a short sentence about..." value={config.testPrompt || ''} onChange={e => save({ testPrompt: e.target.value })} style={styles.input} />
+            </div>
+            
+            <button onClick={handleValidateKey} disabled={!isApiKeySet || isCheckingKey} style={{ ...styles.fullBtn, background: '#f3f2f1' }}>
+              {isCheckingKey ? <><RefreshCw size={14} className="spin" /> Checking...</> : <><Sparkles size={14} /> Test My API Key</>}
+            </button>
+            
+            {validationText && (
+              <div style={styles.validationResult}>
+                <div style={{ fontSize: 10, color: '#999', marginBottom: 4 }}>Gemini Response:</div>
+                <div style={{ fontSize: 12, fontStyle: 'italic', color: '#444' }}>"{validationText}"</div>
+              </div>
+            )}
           </section>
           
-          {/* Timing Settings */}
+          {/* Automation Settings */}
           <section style={styles.card}>
-            <div style={styles.cardHeader}><h3 style={styles.cardTitle}>Automation Speed</h3></div>
+            <div style={styles.cardHeader}><h3 style={styles.cardTitle}>Automation Settings</h3></div>
+            
+            <div style={{ ...styles.row, marginBottom: 12 }}>
+              <label style={{ ...styles.small, width: 100 }}>Model Name:</label>
+              <input type="text" value={config.modelName || 'gemma-4-31b-it'} onChange={e => save({ modelName: e.target.value })} style={styles.input} />
+            </div>
+
+            <div style={{ ...styles.row, marginBottom: 12 }}>
+              <label style={{ ...styles.small, flex: 1, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 8 }}>
+                <input type="checkbox" checked={config.disableEntropy || false} onChange={e => save({ disableEntropy: e.target.checked, ...(e.target.checked ? { isEntropyCharged: true } : {}) })} />
+                <strong>Fast Forward (Disable Entropy)</strong>
+              </label>
+            </div>
             <div style={{ ...styles.row, marginBottom: 8 }}>
               <label style={{ ...styles.small, width: 100 }}>Min Delay (ms):</label>
               <input type="number" min={0} value={config.minDelayMs ?? 400} onChange={e => save({ minDelayMs: parseInt(e.target.value) || 0 })} style={styles.input} />
             </div>
-            <div style={styles.row}>
+            <div style={{ ...styles.row, marginBottom: 12 }}>
               <label style={{ ...styles.small, width: 100 }}>Max Delay (ms):</label>
               <input type="number" min={0} value={config.maxDelayMs ?? 1200} onChange={e => save({ maxDelayMs: parseInt(e.target.value) || 0 })} style={styles.input} />
             </div>
-            <div style={{ ...styles.small, marginTop: 8, color: '#666' }}>Random delay between each field interaction to simulate human behavior.</div>
+            
+            <div style={{ ...styles.small, marginTop: 4, color: '#666' }}>Fast Forward skips entropy collection and removes randomized pauses.</div>
           </section>
+
+          {/* Entropy — moved from Main */}
+          {!config.disableEntropy && (
+            <section style={{ ...styles.card, ...(isEntropyCharged ? styles.chargedCard : {}), padding: 0, overflow: 'hidden' }}>
+              <div style={{ padding: '14px 14px 4px 14px' }}>
+                <h3 style={styles.cardTitle}><MousePointer2 size={16} /> Human Entropy Generator</h3>
+                <p style={{ ...styles.small, margin: '4px 0 10px 0' }}>Capture organic movement to seed the random data generator.</p>
+              </div>
+              
+              {isCharging ? (
+                <div style={styles.entropyLargeZone}>
+                  <div style={styles.entropyVisualizer}>
+                    {[...Array(5)].map((_, i) => (
+                      <div key={i} className="pulse" style={{ 
+                        position: 'absolute', 
+                        left: `${20 + i * 15}%`, 
+                        top: `${30 + (i % 3) * 20}%`,
+                        width: 4, height: 4, borderRadius: '50%', background: '#0078d4'
+                      }} />
+                    ))}
+                    <div style={styles.countdownNumLarge}>{countdown}%</div>
+                  </div>
+                  <div style={styles.progressBarLarge}>
+                    <div style={{ ...styles.progressFillLarge, width: `${countdown}%` }} />
+                  </div>
+                  <div style={{ ...styles.small, fontWeight: 600, color: '#0078d4' }}>
+                    Wiggle mouse &amp; scroll active page!
+                  </div>
+                </div>
+              ) : (
+                <div style={{ padding: 14 }}>
+                  <button onClick={handleStartEntropy} style={{ 
+                    ...styles.fullBtn, 
+                    height: 60,
+                    fontSize: 14,
+                    flexDirection: 'column',
+                    background: isEntropyCharged ? '#107c41' : '#ffb900', 
+                    color: isEntropyCharged ? '#fff' : '#323130',
+                    border: 'none',
+                    boxShadow: '0 4px 12px rgba(0,0,0,0.1)'
+                  }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
+                      {isEntropyCharged ? <><Database size={18} /> Entropy Charged</> : 'Start Charging'}
+                    </div>
+                    <div style={{ fontSize: 10, opacity: 0.8, marginTop: 2 }}>
+                      {isEntropyCharged ? 'Used for all random decisions' : 'Move mouse on the Forms page for 7 seconds'}
+                    </div>
+                  </button>
+                </div>
+              )}
+            </section>
+          )}
         </div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
@@ -356,8 +582,8 @@ export default function App() {
                             <Sparkles size={13}/> AI {f.useAI ? 'On' : 'Off'}
                           </button>
                         )}
-                        <button onClick={() => handleTestField(f.title)} style={styles.toggleBtn}>
-                          <Play size={13}/> Test
+                        <button onClick={() => handleTestField(f.title)} disabled={testingField === f.title} style={styles.toggleBtn}>
+                          {testingField === f.title ? <><RefreshCw size={13} className="spin"/> Testing...</> : <><Play size={13}/> Test</>}
                         </button>
                         <button onClick={() => handleRemoveField(f.title)} style={{ ...styles.toggleBtn, color: '#d13438', marginLeft: 'auto' }}>
                           <Trash2 size={13}/> Remove
@@ -388,61 +614,11 @@ export default function App() {
               <label style={styles.small}>Submissions:</label>
               <input type="number" min={1} max={1000} value={config.submissionsRequired} onChange={e => save({ submissionsRequired: parseInt(e.target.value) || 1 })} style={{ ...styles.input, width: 70 }} />
             </div>
-            <button onClick={handleRun} disabled={!config.recipe || isRunning || !isEntropyCharged} style={{ ...styles.fullBtn, background: (!config.recipe || isRunning || !isEntropyCharged) ? '#e1e1e1' : '#107c41', color: '#fff', fontSize: 16, padding: '14px' }}>
+            <button onClick={handleRun} disabled={!config.recipe || isRunning || (!config.disableEntropy && !isEntropyCharged)} style={{ ...styles.fullBtn, background: (!config.recipe || isRunning || (!config.disableEntropy && !isEntropyCharged)) ? '#e1e1e1' : '#107c41', color: '#fff', fontSize: 16, padding: '14px' }}>
               <Play size={18} fill="currentColor" style={{ marginRight: 6 }} /> {isRunning ? 'Running...' : 'Start Automation'}
             </button>
           </section>
 
-          {/* Entropy */}
-          <section style={{ ...styles.card, ...(isEntropyCharged ? styles.chargedCard : {}), padding: 0, overflow: 'hidden' }}>
-            <div style={{ padding: '14px 14px 4px 14px' }}>
-              <h3 style={styles.cardTitle}><MousePointer2 size={16} /> Human Entropy Generator</h3>
-              <p style={{ ...styles.small, margin: '4px 0 10px 0' }}>Capture organic movement to seed the random data generator.</p>
-            </div>
-            
-            {isCharging ? (
-              <div style={styles.entropyLargeZone}>
-                <div style={styles.entropyVisualizer}>
-                  {/* Decorative particles to show activity */}
-                  {[...Array(5)].map((_, i) => (
-                    <div key={i} className="pulse" style={{ 
-                      position: 'absolute', 
-                      left: `${20 + i * 15}%`, 
-                      top: `${30 + (i % 3) * 20}%`,
-                      width: 4, height: 4, borderRadius: '50%', background: '#0078d4'
-                    }} />
-                  ))}
-                  <div style={styles.countdownNumLarge}>{countdown}%</div>
-                </div>
-                <div style={styles.progressBarLarge}>
-                  <div style={{ ...styles.progressFillLarge, width: `${countdown}%` }} />
-                </div>
-                <div style={{ ...styles.small, fontWeight: 600, color: '#0078d4' }}>
-                  Wiggle mouse & scroll active page!
-                </div>
-              </div>
-            ) : (
-              <div style={{ padding: 14 }}>
-                <button onClick={handleStartEntropy} style={{ 
-                  ...styles.fullBtn, 
-                  height: 80,
-                  fontSize: 16,
-                  flexDirection: 'column',
-                  background: isEntropyCharged ? '#107c41' : '#ffb900', 
-                  color: isEntropyCharged ? '#fff' : '#323130',
-                  border: 'none',
-                  boxShadow: '0 4px 12px rgba(0,0,0,0.1)'
-                }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
-                    {isEntropyCharged ? <><Database size={20} /> Entropy Charged</> : 'Start Charging'}
-                  </div>
-                  <div style={{ fontSize: 11, opacity: 0.8, marginTop: 4 }}>
-                    {isEntropyCharged ? 'Used for all random decisions' : 'Requires movement & scroll data'}
-                  </div>
-                </button>
-              </div>
-            )}
-          </section>
 
           {/* Logs */}
           {logs.length > 0 && (
@@ -518,4 +694,5 @@ const styles: Record<string, React.CSSProperties> = {
   countdownNumLarge: { fontSize: 32, fontWeight: 800, color: '#0078d4', zIndex: 1 },
   progressBarLarge: { width: '100%', height: 10, background: '#e1e1e1', borderRadius: 5, overflow: 'hidden' },
   progressFillLarge: { height: '100%', background: 'linear-gradient(90deg, #0078d4, #00c6ff)', transition: 'width 0.2s ease-out' },
+  validationResult: { marginTop: 12, padding: 10, background: '#f8f9fa', borderRadius: 6, borderLeft: '3px solid #0078d4' },
 };

@@ -59,6 +59,7 @@ export class DataGenerator {
       case 'textarea':
         return this.generateTextForTitle(field, seed);
       case 'radio':
+      case 'likert':
       case 'checkbox':
       case 'dropdown':
         return this.generateChoiceIndex(field);
@@ -97,8 +98,8 @@ export class DataGenerator {
     if (lowerTitle.includes('gender')) return faker.helpers.arrayElement(['Male', 'Female', 'Non-binary', 'Prefer not to say']);
     if (lowerTitle.includes('department') || lowerTitle.includes('dept')) return faker.commerce.department();
 
-    // For longer text fields or when AI is enabled, try Gemini
-    if (field.useAI && (field.type === 'textarea' || lowerTitle.includes('describe') || lowerTitle.includes('explain') || lowerTitle.includes('feedback') || lowerTitle.includes('comment') || lowerTitle.includes('suggestion') || lowerTitle.includes('opinion'))) {
+    // For text fields when AI is enabled, try Gemini
+    if (field.useAI && (field.type === 'textarea' || field.type === 'text')) {
       try {
         const toneInstruction = persona?.tone === 'formal' ? 'Use a formal, professional tone.' :
           persona?.tone === 'casual' ? 'Use a casual, conversational tone.' :

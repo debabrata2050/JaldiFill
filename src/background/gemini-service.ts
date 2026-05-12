@@ -3,6 +3,8 @@
  * exponential backoff with jitter, and detailed failure logging.
  */
 
+import { loadConfig } from '../common/store';
+
 const COOKIE_URL = 'https://generativelanguage.googleapis.com';
 const COOKIE_NAME = 'GEMINI_API_KEY';
 
@@ -36,30 +38,57 @@ export class GeminiService {
   // ─── Key Management ──────────────────────────────────────────────────
 
   static async storeKey(key: string): Promise<void> {
-    const expirationDate = (Date.now() / 1000) + 86400; // 24 hours
-    await chrome.cookies.set({
-      url: COOKIE_URL,
-      name: COOKIE_NAME,
-      value: key,
-      httpOnly: true,
-      secure: true,
-      expirationDate,
-    });
+    await chrome.storage.local.set({ [COOKIE_NAME]: key.trim() });
   }
 
   static async getKey(): Promise<string | null> {
-    const cookie = await chrome.cookies.get({
-      url: COOKIE_URL,
-      name: COOKIE_NAME,
-    });
-    return cookie ? cookie.value : null;
+    const data = await chrome.storage.local.get(COOKIE_NAME);
+    const key = data[COOKIE_NAME];
+    return typeof key === 'string' ? key : null;
   }
 
   static async clearKey(): Promise<void> {
-    await chrome.cookies.remove({
-      url: COOKIE_URL,
-      name: COOKIE_NAME,
-    });
+    await chrome.storage.local.remove(COOKIE_NAME);
+  }
+  
+  static async validateKey(): Promise<string> {
+    const key = await this.getKey();
+    if (!key) throw new Error('No API key configured');
+
+    const prompt = 'Write a short sentence about why data diversity is important in AI.';
+    const config = await loadConfig();
+    const model = config.modelName || 'gemma-4-31b-it';
+    const response = await fetch(
+      `${COOKIE_URL}/v1beta/models/${model}:generateContent?key=${key}`,
+      {
+        method: 'POST',
+        headers: { 
+          'Content-Type': 'application/json',
+          'X-goog-api-key': key
+        },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: { maxOutputTokens: 50 },
+        }),
+      }
+    );
+
+    if (!response.ok) {
+      const errorData = await response.json().catch(() => ({}));
+      const apiMsg = errorData.error?.message || 'Unknown error';
+      const status = response.status;
+      
+      if (status === 404) {
+        throw new Error(`Model "${model}" not found. Please check the model name.`);
+      }
+      if (status === 400 && apiMsg.toLowerCase().includes('key')) {
+        throw new Error('Invalid API key. Please check your key in settings.');
+      }
+      throw new Error(`API Error ${status}: ${apiMsg}`);
+    }
+
+    const data = await response.json();
+    return data.candidates?.[0]?.content?.parts?.[0]?.text || '';
   }
 
   // ─── Queue Status ────────────────────────────────────────────────────
@@ -129,11 +158,16 @@ export class GeminiService {
     }
 
     try {
+      const config = await loadConfig();
+      const model = config.modelName || 'gemma-4-31b-it';
       const response = await fetch(
-        `${COOKIE_URL}/v1beta/models/gemini-2.0-flash:generateContent?key=${key}`,
+        `${COOKIE_URL}/v1beta/models/${model}:generateContent?key=${key}`,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 
+            'Content-Type': 'application/json',
+            'X-goog-api-key': key
+          },
           body: JSON.stringify({
             contents: [{ parts: [{ text: item.prompt }] }],
             generationConfig: {

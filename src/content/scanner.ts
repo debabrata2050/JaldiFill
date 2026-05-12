@@ -206,9 +206,19 @@ export class FormScanner {
   }
 
   private detectType(container: Element): FormField['type'] {
-    // Likert
+    // Likert — check multiple signals
     const likertRows = container.querySelectorAll('[role="radiogroup"]');
-    if (container.querySelector('.office-form-likert, [data-automation-id="likertQuestionItem"], [role="grid"], [data-automation-id="matrixQuestionItem"]') || likertRows.length > 1) return 'likert';
+    const likerSubQuestions = container.querySelectorAll('[data-automation-id="likerSubQuestion"]');
+    // Check for hidden "Likert." text in the question info span (e.g. QuestionInfo_xxx)
+    const questionInfoSpan = container.querySelector('[id^="QuestionInfo_"]');
+    const hasLikertText = questionInfoSpan?.textContent?.toLowerCase().includes('likert') || false;
+    
+    if (
+      container.querySelector('.office-form-likert, [data-automation-id="likertQuestionItem"], [role="grid"], [data-automation-id="matrixQuestionItem"]') ||
+      likertRows.length > 1 ||
+      likerSubQuestions.length > 0 ||
+      hasLikertText
+    ) return 'likert';
     
     // Radio group
     if (container.querySelector('[role="radiogroup"], input[type="radio"], [role="radio"]')) return 'radio';
@@ -344,38 +354,54 @@ export class FormScanner {
   private handleLikertGrid(container: Element, parentTitle: string, required: boolean): FormField[] {
     const fields: FormField[] = [];
     
-    // 1. Find columns (options)
-    const columnLabels = Array.from(container.querySelectorAll('.office-form-likert-column-label, [role="columnheader"]'))
+    // 1. Find columns (options) — desktop uses column headers, mobile uses option labels inside each row
+    let columnLabels = Array.from(container.querySelectorAll('.office-form-likert-column-label, [role="columnheader"]'))
       .map(el => el.textContent?.trim() || '')
       .filter(Boolean);
 
     // 2. Find rows (sub-questions)
-    let rows = Array.from(container.querySelectorAll('.office-form-likert-row, [role="row"]:not([role="rowheader"])'));
+    let rows = Array.from(container.querySelectorAll('.office-form-likert-row, [role="row"]:not([role="rowheader"]), [data-automation-id="likerSubQuestion"]'));
     if (rows.length === 0) {
       // Fallback to radiogroups
       rows = Array.from(container.querySelectorAll('[role="radiogroup"]'));
     }
     
     for (const row of rows) {
-      const rowTitleEl = row.querySelector('.office-form-likert-row-label, [role="rowheader"], td:first-child');
-      let subTitle = rowTitleEl?.textContent?.trim() || '';
+      // Try multiple selectors for sub-question title
+      let subTitle = '';
       
+      // Standard desktop selectors
+      const rowTitleEl = row.querySelector('.office-form-likert-row-label, [role="rowheader"], td:first-child');
+      if (rowTitleEl) {
+        subTitle = rowTitleEl.textContent?.trim() || '';
+      }
+      
+      // Mobile: the title is in a div that contains a span.text-format-content
+      // This is the first direct child div of likerSubQuestion
+      if (!subTitle) {
+        const mobileTitle = row.querySelector('[class*="-ta-"]');
+        if (mobileTitle) {
+          subTitle = mobileTitle.textContent?.trim() || '';
+        }
+      }
+      
+      // Fallback: aria-label
       if (!subTitle && row.hasAttribute('aria-label')) {
         subTitle = row.getAttribute('aria-label')?.trim() || '';
       }
 
       if (!subTitle) {
-        // If we still don't have a subTitle, try to extract it from the first radio button's label
+        // Extract from first radio button's aria-label
         const firstRadio = row.querySelector('[role="radio"], input[type="radio"]');
         if (firstRadio) {
-          const label = this.findLabelForElement(firstRadio, row);
-          if (label) {
-            // Usually the label for a Likert radio is "Row Title. Column Title."
-            const parts = label.split('.');
-            if (parts.length > 1) {
-              subTitle = parts[0].trim();
+          const ariaLabel = firstRadio.getAttribute('aria-label') || '';
+          if (ariaLabel) {
+            // Labels are like "Q5. Tesco demonstrates... 1" — extract everything before the last number
+            const match = ariaLabel.match(/^(.+?)\s+\d+$/);
+            if (match) {
+              subTitle = match[1].trim();
             } else {
-               subTitle = label;
+              subTitle = ariaLabel;
             }
           }
         }
@@ -385,7 +411,19 @@ export class FormScanner {
       const radioButtons = Array.from(row.querySelectorAll('[role="radio"], input[type="radio"]'));
       if (radioButtons.length === 0) continue;
       
-      // If column labels are missing or don't match radio count, try to infer
+      // If column labels are missing, try to extract from likerOption labels in this row
+      if (columnLabels.length === 0 || columnLabels.length !== radioButtons.length) {
+        const rowColumnLabels = Array.from(row.querySelectorAll('[data-automation-id="likerOption"]'))
+          .map(opt => {
+            const labelEl = opt.querySelector('[class*="-kl-"]');
+            return labelEl?.textContent?.trim() || '';
+          })
+          .filter(Boolean);
+        if (rowColumnLabels.length === radioButtons.length) {
+          columnLabels = rowColumnLabels;
+        }
+      }
+
       const options = columnLabels.length === radioButtons.length ? columnLabels : 
                       radioButtons.map((_, i) => `${subTitle} Option ${i + 1}`);
 

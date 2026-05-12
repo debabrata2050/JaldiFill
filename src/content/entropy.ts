@@ -10,6 +10,8 @@ export class EntropyCollector {
   private lastTime = 0;
   private lastX = 0;
   private lastY = 0;
+  private collectionDuration = 7000; // 7 seconds
+  private collectionStartTime = 0;
 
   start() {
     this.isCollecting = true;
@@ -19,6 +21,7 @@ export class EntropyCollector {
     this.lastTime = performance.now();
     this.lastX = 0;
     this.lastY = 0;
+    this.collectionStartTime = Date.now();
 
     document.addEventListener('mousemove', this.handleMouseMove);
     document.addEventListener('keydown', this.handleKeyDown);
@@ -35,9 +38,9 @@ export class EntropyCollector {
   }
 
   getProgress(): number {
-    const maxSamples = 200; // Target number of samples for 100%
-    const currentSamples = this.coordBuffer.length + this.velocityBuffer.length + (this.timingBuffer.length * 0.5);
-    return Math.min(100, Math.round((currentSamples / maxSamples) * 100));
+    if (!this.isCollecting) return 0;
+    const elapsed = Date.now() - this.collectionStartTime;
+    return Math.min(100, Math.floor((elapsed / this.collectionDuration) * 100));
   }
 
   private handleMouseMove = (e: MouseEvent) => {
@@ -97,6 +100,24 @@ export class EntropyCollector {
       this.timingBuffer.push(delta);
     }
   };
+
+  /**
+   * Feed new data back into the entropy pool to influence future randomness.
+   */
+  feed(data: string) {
+    let val = 0;
+    for (let i = 0; i < data.length; i++) {
+      val = (val << 5) - val + data.charCodeAt(i);
+      val |= 0;
+    }
+    // Mix the resulting value into the timing buffer
+    this.timingBuffer.push(Math.abs(val) % 1000);
+    
+    // Keep buffer capped
+    if (this.timingBuffer.length > 1000) {
+      this.timingBuffer.shift();
+    }
+  }
 
   /**
    * Generates a high-quality random seed by combining:

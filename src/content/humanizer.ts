@@ -4,10 +4,12 @@
  * dropdown interactions, rating clicks, date picker interactions, and ranking drag-and-drop.
  */
 export class Humanizer {
+  static entropyDisabled = false;
 
   // ─── Timing ──────────────────────────────────────────────────────────
 
   static async sleep(min: number, max: number) {
+    if (this.entropyDisabled) return Promise.resolve();
     const delay = Math.floor(Math.random() * (max - min + 1) + min);
     return new Promise(resolve => setTimeout(resolve, delay));
   }
@@ -19,6 +21,7 @@ export class Humanizer {
    * This creates non-linear, human-like cursor trajectories.
    */
   static async simulateMousePath(targetElement: HTMLElement) {
+    if (this.entropyDisabled) return;
     const rect = targetElement.getBoundingClientRect();
     const targetX = rect.left + rect.width / 2 + (Math.random() * 10 - 5);
     const targetY = rect.top + rect.height / 2 + (Math.random() * 10 - 5);
@@ -58,7 +61,17 @@ export class Humanizer {
   // ─── Click ───────────────────────────────────────────────────────────
 
   static async simulateMouseClick(element: HTMLElement) {
-    // Scroll element into view with variable behavior
+    if (this.entropyDisabled) {
+      // Fast mode: minimal events, no delays
+      element.scrollIntoView({ behavior: 'auto', block: 'center' });
+      element.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+      element.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0 }));
+      element.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0 }));
+      await new Promise(r => setTimeout(r, 30)); // minimal wait for event processing
+      return;
+    }
+
+    // Normal mode: full human simulation
     const scrollBehavior = Math.random() > 0.3 ? 'smooth' : 'auto';
     element.scrollIntoView({ behavior: scrollBehavior as ScrollBehavior, block: 'center' });
     await this.sleep(200, 600);
@@ -82,6 +95,24 @@ export class Humanizer {
   // ─── Typing ──────────────────────────────────────────────────────────
 
   static async simulateTyping(element: HTMLInputElement | HTMLTextAreaElement, text: string) {
+    if (this.entropyDisabled) {
+      // Fast mode: set value directly
+      element.focus();
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set
+        || Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
+      if (setter) {
+        setter.call(element, text);
+      } else {
+        element.value = text;
+      }
+      element.dispatchEvent(new Event('input', { bubbles: true }));
+      element.dispatchEvent(new Event('change', { bubbles: true }));
+      element.blur();
+      await new Promise(r => setTimeout(r, 30));
+      return;
+    }
+
+    // Normal mode: human-like typing
     await this.simulateMouseClick(element);
     element.focus();
     await this.sleep(80, 200);
@@ -129,6 +160,8 @@ export class Humanizer {
       }));
 
       // Jittered delay — variable typing speed with occasional pauses
+      if (this.entropyDisabled) continue;
+      
       let delay: number;
       const rand = Math.random();
       if (rand < 0.05) {
@@ -249,7 +282,7 @@ export class Humanizer {
     ) as HTMLElement | null;
 
     if (submitBtn) {
-      await this.sleep(500, 1500); // Pause before submitting
+      await this.sleep(300, 800); // Faster pause before submitting
       await this.simulateMouseClick(submitBtn);
       return true;
     }
@@ -260,19 +293,20 @@ export class Humanizer {
    * Find and click the "Submit another response" link.
    */
   static async findAndClickSubmitAnother(): Promise<boolean> {
-    await this.sleep(2000, 4000); // Wait for confirmation page to load
+    await this.sleep(1000, 2000); // Faster wait for confirmation page to load
 
     const link = (
+      document.querySelector('[data-automation-id="submitAnother"]') ||
       document.querySelector('a[data-automation-id="submitAnotherResponse"]') ||
       document.querySelector('.office-form-submit-another-response') ||
-      Array.from(document.querySelectorAll('a, button')).find(
+      Array.from(document.querySelectorAll('a, button, [role="link"]')).find(
         el => el.textContent?.includes('Submit another response') || el.textContent?.includes('another response')
       )
     ) as HTMLElement | null;
 
     if (link) {
       await this.simulateMouseClick(link);
-      await this.sleep(2000, 5000); // Wait for form to reload
+      await this.sleep(1000, 3000); // Faster wait for form to reload
       return true;
     }
     return false;

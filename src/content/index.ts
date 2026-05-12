@@ -65,6 +65,7 @@ chrome.runtime.onMessage.addListener((message: any, _sender: chrome.runtime.Mess
     automationStopped = false;
     const minDelay = message.minDelay || 400;
     const maxDelay = message.maxDelay || 1200;
+    Humanizer.entropyDisabled = message.disableEntropy || false;
     runAutomationLoop(message.recipe, message.totalSubmissions || 1, minDelay, maxDelay)
       .then(() => sendResponse({ success: true }))
       .catch((err) => sendResponse({ error: err.message }));
@@ -80,6 +81,7 @@ chrome.runtime.onMessage.addListener((message: any, _sender: chrome.runtime.Mess
   }
 
   if (message.type === 'TEST_QUESTION') {
+    Humanizer.entropyDisabled = message.disableEntropy || false;
     testQuestion(message.field)
       .then(() => sendResponse({ success: true }))
       .catch((err) => sendResponse({ error: err.message }));
@@ -98,14 +100,16 @@ chrome.runtime.onMessage.addListener((message: any, _sender: chrome.runtime.Mess
 
 async function testQuestion(field: FormField) {
   log('info', `Testing question: "${field.title}"`);
-  const seed = entropy.getSeed() + Math.random();
-  DataGenerator.generatePersona(seed);
+  let currentSeed = entropy.getSeed() + Math.random();
+  DataGenerator.generatePersona(currentSeed);
 
   try {
     if (field.type === 'text' || field.type === 'textarea') {
       const element = await findElementByRobustSelector(field.id);
       if (!element) throw new Error('Element not found');
-      const answer = await DataGenerator.generateAnswer(field, seed);
+      const answer = await DataGenerator.generateAnswer(field, currentSeed);
+      entropy.feed(answer);
+      currentSeed = entropy.getSeed();
       await Humanizer.simulateTyping(element as HTMLInputElement, answer);
     } else if (field.type === 'radio' || field.type === 'likert') {
       const element = await findElementByRobustSelector(field.id);
@@ -165,10 +169,10 @@ async function findElementByRobustSelector(selector: string): Promise<HTMLElemen
   // If it's a Likert row, narrow down to the specific row
   if (title.includes(' - ')) {
     const subTitle = title.split(' - ').slice(1).join(' - ').trim();
-    const rows = Array.from(targetContainer.querySelectorAll('.office-form-likert-row, [role="row"], [role="radiogroup"]'));
+    const rows = Array.from(targetContainer.querySelectorAll('.office-form-likert-row, [role="row"], [role="radiogroup"], [data-automation-id="likerSubQuestion"]'));
     const targetRow = rows.find(r => {
-      const rowHeader = r.querySelector('.office-form-likert-row-label, [role="rowheader"], td:first-child');
-      const headerText = rowHeader?.textContent?.trim() || '';
+      const rowHeader = r.querySelector('.office-form-likert-row-label, [role="rowheader"], td:first-child, .-ta-471');
+      const headerText = rowHeader?.textContent?.trim().replace(/\s+$/, '') || '';
       if (headerText === subTitle) return true;
       if (r.getAttribute('aria-label')?.trim() === subTitle) return true;
       
@@ -253,8 +257,8 @@ function findQuestionContainer(title: string): Element | null {
 // ─── Fill a single form ─────────────────────────────────────────────
 
 async function fillForm(recipe: FormRecipe, minDelay: number, maxDelay: number) {
-  const seed = entropy.getSeed();
-  DataGenerator.generatePersona(seed);
+  let currentSeed = entropy.getSeed();
+  DataGenerator.generatePersona(currentSeed);
 
   // Group fields by question title to avoid duplicate processing
   const questionGroups = new Map<string, FormField[]>();
@@ -263,6 +267,16 @@ async function fillForm(recipe: FormRecipe, minDelay: number, maxDelay: number) 
     const existing = questionGroups.get(field.title) || [];
     existing.push(field);
     questionGroups.set(field.title, existing);
+  }
+
+  // ── Async AI Prefetch: generate all text answers in parallel ──
+  const aiAnswers = new Map<string, Promise<string>>();
+  for (const [title, fields] of questionGroups) {
+    const first = fields[0];
+    if ((first.type === 'text' || first.type === 'textarea') && first.useAI) {
+      const fieldSeed = currentSeed + title.length * 0.001;
+      aiAnswers.set(title, DataGenerator.generateAnswer(first, fieldSeed));
+    }
   }
 
   for (const [title, fields] of questionGroups) {
@@ -278,12 +292,18 @@ async function fillForm(recipe: FormRecipe, minDelay: number, maxDelay: number) 
           log('warn', `Field not found: "${title}"`);
           continue;
         }
-        const answer = await DataGenerator.generateAnswer(firstField, seed + Math.random());
+        // Use prefetched AI answer if available, else generate now
+        const answer = aiAnswers.has(title) 
+          ? await aiAnswers.get(title)! 
+          : await DataGenerator.generateAnswer(firstField, currentSeed);
+        entropy.feed(answer);
+        currentSeed = entropy.getSeed();
         await Humanizer.simulateTyping(element as HTMLInputElement, answer);
 
       } else if (firstField.type === 'radio' || firstField.type === 'likert') {
-        // Pick a random option from the available radio buttons
-        const answer = await DataGenerator.generateAnswer(firstField, seed + Math.random());
+        const answer = await DataGenerator.generateAnswer(firstField, currentSeed);
+        entropy.feed(answer);
+        currentSeed = entropy.getSeed();
         const optionIndex = parseInt(answer) || 0;
         const targetField = fields[optionIndex] || fields[Math.floor(Math.random() * fields.length)];
         const element = await findElementByRobustSelector(targetField.id);
@@ -294,22 +314,25 @@ async function fillForm(recipe: FormRecipe, minDelay: number, maxDelay: number) 
         }
 
       } else if (firstField.type === 'checkbox') {
-        // Select random checkboxes
-        const answer = await DataGenerator.generateAnswer(firstField, seed + Math.random());
+        const answer = await DataGenerator.generateAnswer(firstField, currentSeed);
+        entropy.feed(answer);
+        currentSeed = entropy.getSeed();
         const indices = answer.split(',').map(Number);
         for (const idx of indices) {
           const targetField = fields[idx] || fields[0];
           const element = await findElementByRobustSelector(targetField.id);
           if (element) {
             await Humanizer.simulateMouseClick(element);
-            await Humanizer.sleep(200, 500);
+            await Humanizer.sleep(100, 300);
           }
         }
 
       } else if (firstField.type === 'dropdown') {
         const container = findQuestionContainer(title);
         if (container) {
-          const answer = await DataGenerator.generateAnswer(firstField, seed + Math.random());
+          const answer = await DataGenerator.generateAnswer(firstField, currentSeed);
+          entropy.feed(answer);
+          currentSeed = entropy.getSeed();
           const optionIndex = parseInt(answer) || 0;
           await Humanizer.simulateDropdownSelect(container, optionIndex);
         }
@@ -317,7 +340,9 @@ async function fillForm(recipe: FormRecipe, minDelay: number, maxDelay: number) 
       } else if (firstField.type === 'rating') {
         const container = findQuestionContainer(title);
         if (container) {
-          const answer = await DataGenerator.generateAnswer(firstField, seed + Math.random());
+          const answer = await DataGenerator.generateAnswer(firstField, currentSeed);
+          entropy.feed(answer);
+          currentSeed = entropy.getSeed();
           const ratingIndex = parseInt(answer) || 0;
           await Humanizer.simulateRating(container, ratingIndex);
         }
@@ -325,14 +350,18 @@ async function fillForm(recipe: FormRecipe, minDelay: number, maxDelay: number) 
       } else if (firstField.type === 'date') {
         const container = findQuestionContainer(title);
         if (container) {
-          const answer = await DataGenerator.generateAnswer(firstField, seed + Math.random());
+          const answer = await DataGenerator.generateAnswer(firstField, currentSeed);
+          entropy.feed(answer);
+          currentSeed = entropy.getSeed();
           await Humanizer.simulateDateInput(container, answer);
         }
 
       } else if (firstField.type === 'ranking') {
         const container = findQuestionContainer(title);
         if (container) {
-          const answer = await DataGenerator.generateAnswer(firstField, seed + Math.random());
+          const answer = await DataGenerator.generateAnswer(firstField, currentSeed);
+          entropy.feed(answer);
+          currentSeed = entropy.getSeed();
           const order = answer.split(',').map(Number);
           await Humanizer.simulateRanking(container, order);
         }
@@ -342,7 +371,7 @@ async function fillForm(recipe: FormRecipe, minDelay: number, maxDelay: number) 
         continue;
       }
 
-      // Randomized pause between fields
+      // Pause between fields
       await Humanizer.sleep(minDelay, maxDelay);
 
     } catch (err: any) {
@@ -363,8 +392,9 @@ async function runAutomationLoop(recipe: FormRecipe, totalSubmissions: number, m
   automationStopped = false;
   let successCount = 0;
   let failureCount = 0;
+  const fastMode = Humanizer.entropyDisabled;
 
-  log('info', `Starting automation: ${totalSubmissions} submissions`);
+  log('info', `Starting automation: ${totalSubmissions} submissions${fastMode ? ' (FAST MODE)' : ''}`);
 
   for (let i = 0; i < totalSubmissions; i++) {
     if (automationStopped) {
@@ -385,14 +415,23 @@ async function runAutomationLoop(recipe: FormRecipe, totalSubmissions: number, m
     }).catch(() => {});
 
     try {
-      // Wait for form to be fully loaded
-      await waitForFormReady();
+      // If we're on the "Thank You" page, click "Submit another response"
+      const isThankYou = await detectThankYouPage();
+      if (isThankYou) {
+        log('info', 'On "Thank You" page. Clicking "Submit another response"...');
+        const clicked = await clickSubmitAnother();
+        if (!clicked) {
+          log('warn', 'Could not find "Submit another response". Reloading...');
+          window.location.href = recipe.url || window.location.href;
+          await waitMs(fastMode ? 2000 : 4000);
+        }
+        await waitForFormReady();
+      }
 
       let pageComplete = false;
       while (!pageComplete && !automationStopped) {
         // Fill what's on the current page
         await fillForm(recipe, minDelay, maxDelay);
-
         if (automationStopped) break;
 
         // Check for "Next" vs "Submit"
@@ -408,11 +447,10 @@ async function runAutomationLoop(recipe: FormRecipe, totalSubmissions: number, m
         ) as HTMLElement | null;
 
         if (nextBtn && (!submitBtn || nextBtn.offsetParent !== null)) {
-          log('info', 'Multi-step detected: Clicking Next...');
+          log('info', 'Multi-step: Clicking Next...');
           await Humanizer.simulateMouseClick(nextBtn);
-          await Humanizer.sleep(1500, 3000);
+          await waitMs(fastMode ? 800 : 2000);
           await waitForFormReady();
-          // Continue loop to fill next page
         } else {
           pageComplete = true;
         }
@@ -421,7 +459,7 @@ async function runAutomationLoop(recipe: FormRecipe, totalSubmissions: number, m
       if (automationStopped) break;
 
       // Final Submit
-      log('info', 'Final step: Clicking submit...');
+      log('info', 'Clicking Submit...');
       chrome.runtime.sendMessage({
         type: 'UPDATE_PROGRESS',
         currentSubmission: submissionNum,
@@ -435,7 +473,6 @@ async function runAutomationLoop(recipe: FormRecipe, totalSubmissions: number, m
         successCount++;
         log('success', `Submission ${submissionNum} completed`);
 
-        // Update progress
         chrome.runtime.sendMessage({
           type: 'UPDATE_PROGRESS',
           currentSubmission: submissionNum,
@@ -444,20 +481,24 @@ async function runAutomationLoop(recipe: FormRecipe, totalSubmissions: number, m
           status: 'waiting',
         }).catch(() => {});
 
-        // If more submissions remain, click "Submit another response"
+        // If more submissions remain, wait for thank-you page then restart
         if (submissionNum < totalSubmissions && !automationStopped) {
-          log('info', 'Looking for "Submit another response" link...');
-          const reloaded = await Humanizer.findAndClickSubmitAnother();
-          if (!reloaded) {
-            log('warn', '"Submit another response" not found. Reloading page...');
-            window.location.reload();
-            await Humanizer.sleep(3000, 6000);
+          log('info', 'Waiting for confirmation page...');
+          await waitForThankYouPage(fastMode ? 5000 : 10000);
+          
+          log('info', 'Clicking "Submit another response"...');
+          const clicked = await clickSubmitAnother();
+          if (!clicked) {
+            log('warn', '"Submit another response" not found. Navigating to form URL...');
+            window.location.href = recipe.url || window.location.href;
+            await waitMs(fastMode ? 2000 : 5000);
           }
 
-          // Randomized delay between submissions (5-15 seconds for human-like behavior)
-          const delay = 5000 + Math.floor(Math.random() * 10000);
-          log('info', `Waiting ${Math.ceil(delay / 1000)}s before next submission...`);
-          await Humanizer.sleep(delay, delay + 2000);
+          // Wait for form to be ready
+          await waitForFormReady();
+          
+          // Brief pause between submissions
+          await waitMs(fastMode ? 300 : 1500);
         }
       } else {
         failureCount++;
@@ -468,11 +509,12 @@ async function runAutomationLoop(recipe: FormRecipe, totalSubmissions: number, m
       failureCount++;
       log('error', `Submission ${submissionNum} failed: ${err.message}`);
 
-      // Try to recover by reloading
+      // Try to recover
       if (submissionNum < totalSubmissions && !automationStopped) {
-        log('info', 'Attempting recovery by reloading...');
-        window.location.reload();
-        await Humanizer.sleep(5000, 8000);
+        log('info', 'Recovery: navigating to form URL...');
+        window.location.href = recipe.url || window.location.href;
+        await waitMs(fastMode ? 3000 : 6000);
+        await waitForFormReady();
       }
     }
   }
@@ -491,6 +533,59 @@ async function runAutomationLoop(recipe: FormRecipe, totalSubmissions: number, m
   }).catch(() => {});
 }
 
+// ── Helper: fixed-time wait (not affected by entropyDisabled) ──
+function waitMs(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+// ── Detect if we're on the Thank You page ──
+async function detectThankYouPage(): Promise<boolean> {
+  return !!(
+    document.querySelector('[data-automation-id="thankYouMessage"]') ||
+    document.querySelector('[class*="thank"]') ||
+    Array.from(document.querySelectorAll('div, span')).find(
+      el => el.textContent?.includes('Your response was submitted') || 
+            el.textContent?.includes('Thank you!')
+    )
+  );
+}
+
+// ── Wait for Thank You page to appear ──
+async function waitForThankYouPage(maxWait = 10000): Promise<void> {
+  const start = Date.now();
+  while (Date.now() - start < maxWait) {
+    if (await detectThankYouPage()) return;
+    await waitMs(300);
+  }
+  log('warn', 'Thank you page not detected within timeout');
+}
+
+// ── Click "Submit another response" with robust selectors ──
+async function clickSubmitAnother(): Promise<boolean> {
+  // Wait a moment for the page to render
+  await waitMs(500);
+
+  const link = (
+    document.querySelector('[data-automation-id="submitAnother"]') ||
+    document.querySelector('a[data-automation-id="submitAnotherResponse"]') ||
+    document.querySelector('.office-form-submit-another-response') ||
+    Array.from(document.querySelectorAll('a, button, [role="link"], [role="button"], span')).find(
+      el => {
+        const text = el.textContent?.toLowerCase() || '';
+        return text.includes('submit another response') || text.includes('another response');
+      }
+    )
+  ) as HTMLElement | null;
+
+  if (link) {
+    link.click();
+    // Wait for navigation/reload
+    await waitMs(2000);
+    return true;
+  }
+  return false;
+}
+
 /**
  * Wait for the form to be ready (DOM loaded, question containers present).
  */
@@ -498,13 +593,13 @@ async function waitForFormReady(maxWait = 15000): Promise<void> {
   const start = Date.now();
   while (Date.now() - start < maxWait) {
     const containers = document.querySelectorAll(
-      '[data-automation-id="questionItem"], [role="listitem"], .office-form-question'
+      '[data-automation-id="questionItem"], [role="listitem"], .office-form-question, [data-automation-id="sectionTitle"]'
     );
     if (containers.length > 0) {
-      await Humanizer.sleep(500, 1000); // Extra buffer
+      await Humanizer.sleep(200, 400); // Faster buffer
       return;
     }
-    await Humanizer.sleep(500, 1000);
+    await Humanizer.sleep(200, 300); // Faster poll
   }
   log('warn', 'Form took too long to load — proceeding anyway');
 }
