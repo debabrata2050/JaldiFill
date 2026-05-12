@@ -20,6 +20,18 @@ function log(level: 'info' | 'warn' | 'error' | 'success', message: string) {
   chrome.runtime.sendMessage({ type: 'ADD_LOG', level, message }).catch(() => {});
 }
 
+// ─── Progress helper — writes directly to storage ────────────────────
+
+async function updateProgress(update: { currentSubmission: number; successCount: number; failureCount: number; status: string }) {
+  try {
+    const data = await chrome.storage.local.get('config');
+    const current = data?.config || {};
+    await chrome.storage.local.set({ config: { ...current, ...update } });
+  } catch (e) {
+    console.warn('[Progress] Storage write failed:', e);
+  }
+}
+
 // ─── Message Handler ─────────────────────────────────────────────────
 
 chrome.runtime.onMessage.addListener((message: any, _sender: chrome.runtime.MessageSender, sendResponse: (response?: any) => void) => {
@@ -405,14 +417,13 @@ async function runAutomationLoop(recipe: FormRecipe, totalSubmissions: number, m
     const submissionNum = i + 1;
     log('info', `──── Submission ${submissionNum}/${totalSubmissions} ────`);
 
-    // Report progress
-    chrome.runtime.sendMessage({
-      type: 'UPDATE_PROGRESS',
+    // Report progress directly to storage
+    await updateProgress({
       currentSubmission: submissionNum,
       successCount,
       failureCount,
       status: 'filling',
-    }).catch(() => {});
+    });
 
     try {
       // If we're on the "Thank You" page, click "Submit another response"
@@ -460,26 +471,24 @@ async function runAutomationLoop(recipe: FormRecipe, totalSubmissions: number, m
 
       // Final Submit
       log('info', 'Clicking Submit...');
-      chrome.runtime.sendMessage({
-        type: 'UPDATE_PROGRESS',
+      await updateProgress({
         currentSubmission: submissionNum,
         successCount,
         failureCount,
         status: 'submitting',
-      }).catch(() => {});
+      });
 
       const submitted = await Humanizer.findAndClickSubmit();
       if (submitted) {
         successCount++;
         log('success', `Submission ${submissionNum} completed`);
 
-        chrome.runtime.sendMessage({
-          type: 'UPDATE_PROGRESS',
+        await updateProgress({
           currentSubmission: submissionNum,
           successCount,
           failureCount,
           status: 'waiting',
-        }).catch(() => {});
+        });
 
         // If more submissions remain, wait for thank-you page then restart
         if (submissionNum < totalSubmissions && !automationStopped) {
@@ -524,13 +533,12 @@ async function runAutomationLoop(recipe: FormRecipe, totalSubmissions: number, m
   const finalStatus = automationStopped ? 'paused' : 'done';
   log('success', `Automation complete: ${successCount} succeeded, ${failureCount} failed`);
 
-  chrome.runtime.sendMessage({
-    type: 'UPDATE_PROGRESS',
+  await updateProgress({
     currentSubmission: successCount + failureCount,
     successCount,
     failureCount,
     status: finalStatus,
-  }).catch(() => {});
+  });
 }
 
 // ── Helper: fixed-time wait (not affected by entropyDisabled) ──

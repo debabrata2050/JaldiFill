@@ -33,15 +33,18 @@ export default function App() {
   const isEntropyCharged = config?.isEntropyCharged || false;
   const isRunning = config?.status === 'filling' || config?.status === 'submitting' || config?.status === 'waiting';
 
-  // Poll config while running
+  // Poll config from storage directly while running (bypasses sleeping service worker)
   useEffect(() => {
     if (!isRunning) return;
-    const interval = setInterval(() => {
-      chrome.runtime.sendMessage({ type: 'GET_CONFIG' }, (r: any) => {
-        if (chrome.runtime.lastError) return;
-        if (r && !r.error) setConfig(r);
-      });
-    }, 2000);
+    const interval = setInterval(async () => {
+      try {
+        const data = await chrome.storage.local.get('config');
+        if (data?.config) {
+          const stored = data.config as AutomationConfig;
+          setConfig((prev) => ({ ...defaultConfig, ...(prev || {}), ...stored }));
+        }
+      } catch {}
+    }, 1500);
     return () => clearInterval(interval);
   }, [isRunning]);
 
@@ -310,15 +313,20 @@ export default function App() {
 
   const handleTestField = async (title: string) => {
     if (!config?.recipe) return;
-    const relatedFields = config.recipe.fields.filter(f => f.title === title && f.enabled);
+    // Allow testing even if field is disabled — test is just a preview
+    const relatedFields = config.recipe.fields.filter(f => f.title === title);
     if (relatedFields.length === 0) return;
     
     const field = relatedFields[Math.floor(Math.random() * relatedFields.length)];
     
     setTestingField(title);
-    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (tabs[0]?.id) {
-      await safeSend(tabs[0].id, { type: 'TEST_QUESTION', field, disableEntropy: config.disableEntropy });
+    try {
+      const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (tabs[0]?.id) {
+        await safeSend(tabs[0].id, { type: 'TEST_QUESTION', field, disableEntropy: config.disableEntropy });
+      }
+    } catch (e) {
+      console.error('[Test] Error:', e);
     }
     setTestingField(null);
   };
