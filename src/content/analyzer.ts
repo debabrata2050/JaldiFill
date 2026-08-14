@@ -8,6 +8,7 @@ export class FormAnalyzer {
   private activeFields: Map<string, FormField> = new Map();
   private isRecording: boolean = false;
   private currentTitle: string = '';
+  private currentQuestionId: string = '';
 
   startRecording() {
     this.isRecording = true;
@@ -39,9 +40,23 @@ export class FormAnalyzer {
   private updateTitle(target: HTMLElement) {
     const questionContainer = target.closest('[data-automation-id="questionItem"], [role="listitem"], .office-form-question');
     if (questionContainer) {
-      const titleEl = questionContainer.querySelector('[data-automation-id="questionTitle"], .office-form-question-title, span[role="heading"]');
+      const qIdEl = questionContainer.querySelector('[id^="QuestionId_"]');
+      this.currentQuestionId = qIdEl?.id || questionContainer.id || '';
+
+      const ordinalEl = questionContainer.querySelector('[data-automation-id="questionOrdinal"], .-hY-219, .-hY-221');
+      const ordinal = ordinalEl?.textContent?.trim() || '';
+
+      const titleEl = questionContainer.querySelector(
+        '[data-automation-id="questionTitle"], .office-form-question-title, span[role="heading"]'
+      );
+
       if (titleEl) {
-        this.currentTitle = (titleEl.textContent || '').replace(/\*$/, '').trim();
+        const clone = titleEl.cloneNode(true) as HTMLElement;
+        clone.querySelectorAll(
+          '[id^="QuestionInfo_"], [data-automation-id="requiredStar"], .css-90, [role="note"], [role="log"], [data-automation-id="questionOrdinal"]'
+        ).forEach(el => el.remove());
+        const clean = clone.textContent?.replace(/\*$/, '').replace(/\s+/g, ' ').trim() || '';
+        this.currentTitle = ordinal ? `${ordinal} ${clean}` : clean;
       }
     }
   }
@@ -56,14 +71,14 @@ export class FormAnalyzer {
     if (!this.isRecording) return;
     const target = e.target as HTMLElement;
 
-    const input = target.closest('input, [role="radio"], [role="checkbox"]') as HTMLElement;
+    const input = target.closest('input, textarea, [role="radio"], [role="checkbox"], button, [data-automation-id="npsCell"]') as HTMLElement;
     if (input) {
       this.updateTitle(input);
       this.registerField(input as HTMLInputElement);
     }
   };
 
-  private registerField(target: HTMLInputElement | HTMLTextAreaElement) {
+  private registerField(target: HTMLElement) {
     if (!this.currentTitle) return;
 
     const container = target.closest('[data-automation-id="questionItem"], [role="listitem"], .office-form-question') as HTMLElement;
@@ -73,27 +88,49 @@ export class FormAnalyzer {
     const role = target.getAttribute('role');
     const inputType = (target as HTMLInputElement).type;
 
-    if (inputType === 'radio' || role === 'radio') type = 'radio';
-    else if (inputType === 'checkbox' || role === 'checkbox') type = 'checkbox';
-    else if (target.tagName === 'TEXTAREA') type = 'textarea';
+    if (container.querySelector('[data-automation-id="npsContainer"]')) {
+      type = 'nps';
+    } else if (container.querySelector('[aria-label*="Star"], [data-automation-id="ratingItem"]')) {
+      type = 'rating';
+    } else if (container.querySelector('[data-automation-id="dateContainer"], .ms-DatePicker')) {
+      type = 'date';
+    } else if (container.querySelector('.lrp-ranking-container, [data-automation-id="rankingItemContent"]')) {
+      type = 'ranking';
+    } else if (inputType === 'radio' || role === 'radio') {
+      type = 'radio';
+    } else if (inputType === 'checkbox' || role === 'checkbox') {
+      type = 'checkbox';
+    } else if (target.tagName === 'TEXTAREA') {
+      type = 'textarea';
+    }
 
-    const allInputsInQuestion = Array.from(container.querySelectorAll('input, textarea, [role="radio"], [role="checkbox"]'));
-    const index = allInputsInQuestion.indexOf(target);
+    const qId = this.currentQuestionId || `QuestionId_${this.activeFields.size + 1}`;
+    const isRequired = container.querySelector('[data-automation-id="requiredStar"], .office-form-required-star') !== null || target.getAttribute('aria-required') === 'true';
 
-    const id = `ROBUST|${this.currentTitle.trim()}|${type}|${index}`;
+    // Extract options if choice type
+    let options: string[] | undefined;
+    if (type === 'radio' || type === 'checkbox') {
+      const choiceItems = container.querySelectorAll('[data-automation-id="choiceItem"], [role="radio"], [role="checkbox"]');
+      if (choiceItems.length > 0) {
+        options = Array.from(choiceItems).map(item => {
+          const textEl = item.querySelector('.text-format-content, label, span[data-automation-value]');
+          return textEl?.textContent?.trim() || item.getAttribute('data-automation-value') || '';
+        }).filter(Boolean);
+      }
+    }
 
-    const isRequired = container.querySelector('.office-form-required-star') !== null || target.getAttribute('aria-required') === 'true';
-
-    if (!this.activeFields.has(id)) {
-      this.activeFields.set(id, {
-        id,
-        title: this.currentTitle.trim(),
+    if (!this.activeFields.has(this.currentTitle)) {
+      this.activeFields.set(this.currentTitle, {
+        id: qId,
+        title: this.currentTitle,
+        questionId: qId,
         type,
         required: isRequired,
+        options,
         enabled: true,
         useAI: type === 'text' || type === 'textarea',
       });
-      console.log(`[FormAutomation] Learned field: ${this.currentTitle} -> Index ${index} (${type})`);
+      console.log(`[FormAutomation] Learned question: ${this.currentTitle} (${type})`);
     }
   }
 }

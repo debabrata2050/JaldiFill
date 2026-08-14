@@ -25,7 +25,7 @@ function log(level: 'info' | 'warn' | 'error' | 'success', message: string) {
 async function updateProgress(update: { currentSubmission: number; successCount: number; failureCount: number; status: string }) {
   try {
     const data = await chrome.storage.local.get('config');
-    const current = data?.config || {};
+    const current = (data?.config as Record<string, any>) || {};
     await chrome.storage.local.set({ config: { ...current, ...update } });
   } catch (e) {
     console.warn('[Progress] Storage write failed:', e);
@@ -38,13 +38,36 @@ chrome.runtime.onMessage.addListener((message: any, _sender: chrome.runtime.Mess
 
   if (message.type === 'SCAN_FORM') {
     log('info', 'Scanning for questions...');
-    setTimeout(() => {
-      const existingFields = message.recipe?.fields || [];
-      const fields = scanner.scan(existingFields);
-      const recipe: FormRecipe = { url: window.location.href, fields };
-      log('success', `Scan complete: ${fields.length} total fields in recipe`);
-      sendResponse({ success: true, recipe });
-    }, 1000);
+    (async () => {
+      try {
+        const clickedStart = scanner.checkAndClickStartPage();
+        if (clickedStart) {
+          log('info', 'Clicked "Start now", loading questions...');
+          await waitMs(1000);
+          await waitForFormReady(5000);
+        } else {
+          await waitMs(300);
+        }
+
+        const existingFields = message.recipe?.fields || [];
+        const prevCount = existingFields.length;
+        const fields = scanner.scan(existingFields);
+        const addedCount = Math.max(0, fields.length - prevCount);
+        const recipe: FormRecipe = { 
+          url: message.recipe?.url || window.location.href, 
+          fields 
+        };
+        if (addedCount > 0) {
+          log('success', `Scan complete: +${addedCount} new question(s) appended (${fields.length} total in memory)`);
+        } else {
+          log('info', `Scan complete: questions synced (${fields.length} total in memory)`);
+        }
+        sendResponse({ success: true, recipe });
+      } catch (err: any) {
+        log('error', `Scan error: ${err.message}`);
+        sendResponse({ error: err.message });
+      }
+    })();
     return true;
   }
 
@@ -55,8 +78,22 @@ chrome.runtime.onMessage.addListener((message: any, _sender: chrome.runtime.Mess
   }
 
   if (message.type === 'STOP_RECORDING') {
-    const fields = analyzer.stopRecording();
-    const recipe: FormRecipe = { url: window.location.href, fields };
+    const newlyRecorded = analyzer.stopRecording();
+    const existingFields = message.recipe?.fields || [];
+    const fields = [...existingFields];
+    for (const f of newlyRecorded) {
+      const idx = fields.findIndex(item => item.title.trim().toLowerCase() === f.title.trim().toLowerCase());
+      if (idx !== -1) {
+        fields[idx] = { ...fields[idx], ...f };
+      } else {
+        fields.push(f);
+      }
+    }
+    const recipe: FormRecipe = { 
+      url: message.recipe?.url || window.location.href, 
+      fields 
+    };
+    log('success', `Recording saved: ${fields.length} total question(s) in memory`);
     sendResponse({ success: true, recipe });
     return true;
   }
@@ -105,6 +142,14 @@ chrome.runtime.onMessage.addListener((message: any, _sender: chrome.runtime.Mess
     return true;
   }
 
+  if (message.type === 'SET_ENTROPY_SEED') {
+    if (typeof message.seed === 'number') {
+      entropy.setSeed(message.seed);
+    }
+    sendResponse({ success: true });
+    return true;
+  }
+
   return false;
 });
 
@@ -117,29 +162,86 @@ async function testQuestion(field: FormField) {
 
   try {
     if (field.type === 'text' || field.type === 'textarea') {
-      const element = await findElementByRobustSelector(field.id);
+      const element = await findElementForQuestion(field, 0);
       if (!element) throw new Error('Element not found');
       const answer = await DataGenerator.generateAnswer(field, currentSeed);
       entropy.feed(answer);
       currentSeed = entropy.getSeed();
       await Humanizer.simulateTyping(element as HTMLInputElement, answer);
     } else if (field.type === 'radio' || field.type === 'likert') {
-      const element = await findElementByRobustSelector(field.id);
+      const answer = await DataGenerator.generateAnswer(field, currentSeed);
+      let optIdx = parseInt(answer, 10);
+      if (isNaN(optIdx) && field.options) {
+        const matched = field.options.findIndex(o => o.trim().toLowerCase() === answer.trim().toLowerCase());
+        optIdx = matched !== -1 ? matched : (field.optionIndex ?? 0);
+      }
+      const targetOpt = !isNaN(optIdx) ? optIdx : (field.optionIndex ?? 0);
+      const element = await findElementForQuestion(field, targetOpt);
       if (element) {
+        entropy.feed(answer);
+        currentSeed = entropy.getSeed();
         await Humanizer.simulateMouseClick(element);
       } else throw new Error(`${field.type} option not found`);
     } else if (field.type === 'checkbox') {
-      const element = await findElementByRobustSelector(field.id);
-      if (element) await Humanizer.simulateMouseClick(element);
-      else throw new Error('Checkbox not found');
+      const answer = await DataGenerator.generateAnswer(field, currentSeed);
+      const indices = answer.split(',').map(s => parseInt(s.trim(), 10)).filter(n => !isNaN(n));
+      if (indices.length > 0) {
+        for (const idx of indices) {
+          const element = await findElementForQuestion(field, idx);
+          if (element) {
+            await Humanizer.simulateMouseClick(element);
+            await Humanizer.sleep(100, 250);
+          }
+        }
+      } else {
+        const element = await findElementForQuestion(field, 0);
+        if (element) await Humanizer.simulateMouseClick(element);
+        else throw new Error('Checkbox not found');
+      }
     } else if (field.type === 'dropdown') {
-      const container = findQuestionContainer(field.title);
-      if (container) await Humanizer.simulateDropdownSelect(container, field.optionIndex || 0);
-      else throw new Error('Dropdown not found');
+      const container = findQuestionContainer(field.title, field.id || field.questionId);
+      if (container) {
+        const answer = await DataGenerator.generateAnswer(field, currentSeed);
+        let optIdx = parseInt(answer, 10);
+        if (isNaN(optIdx) && field.options) {
+          const matched = field.options.findIndex(o => o.trim().toLowerCase() === answer.trim().toLowerCase());
+          optIdx = matched !== -1 ? matched : 0;
+        }
+        await Humanizer.simulateDropdownSelect(container as HTMLElement, isNaN(optIdx) ? 0 : optIdx);
+      } else throw new Error('Dropdown container not found');
     } else if (field.type === 'rating') {
-      const container = findQuestionContainer(field.title);
-      if (container) await Humanizer.simulateRating(container, field.optionIndex || 0);
-      else throw new Error('Rating not found');
+      const container = findQuestionContainer(field.title, field.id || field.questionId);
+      if (container) {
+        const answer = await DataGenerator.generateAnswer(field, currentSeed);
+        const ratingIdx = parseInt(answer, 10);
+        await Humanizer.simulateRating(container as HTMLElement, isNaN(ratingIdx) ? 0 : ratingIdx);
+      } else throw new Error('Rating not found');
+    } else if (field.type === 'nps') {
+      const container = findQuestionContainer(field.title, field.id || field.questionId);
+      if (container) {
+        const answer = await DataGenerator.generateAnswer(field, currentSeed);
+        await Humanizer.simulateNPS(container as HTMLElement, answer);
+      } else throw new Error('NPS container not found');
+    } else if (field.type === 'date') {
+      const container = findQuestionContainer(field.title, field.id || field.questionId);
+      if (container) {
+        let answer = await DataGenerator.generateAnswer(field, currentSeed);
+        if (answer.toLowerCase() === 'today') {
+          const now = new Date();
+          const day = String(now.getDate()).padStart(2, '0');
+          const month = String(now.getMonth() + 1).padStart(2, '0');
+          const year = now.getFullYear();
+          answer = `${day}/${month}/${year}`;
+        }
+        await Humanizer.simulateDateInput(container as HTMLElement, answer);
+      } else throw new Error('Date input not found');
+    } else if (field.type === 'ranking') {
+      const container = findQuestionContainer(field.title, field.id || field.questionId);
+      if (container) {
+        const answer = await DataGenerator.generateAnswer(field, currentSeed);
+        const order = answer.split(',').map(s => parseInt(s.trim(), 10)).filter(n => !isNaN(n));
+        await Humanizer.simulateRanking(container as HTMLElement, order);
+      } else throw new Error('Ranking container not found');
     } else {
       log('warn', `Test not fully supported for type: ${field.type}`);
     }
@@ -151,6 +253,68 @@ async function testQuestion(field: FormField) {
 
 // ─── Form Field Interaction ─────────────────────────────────────────
 
+function findQuestionContainer(title: string, questionId?: string): Element | null {
+  // 1. Exact ID match or base ID match if available
+  if (questionId) {
+    let el = document.getElementById(questionId);
+    if (!el && questionId.includes('_')) {
+      const baseId = questionId.replace(/_\d+$/, '');
+      el = document.getElementById(baseId);
+    }
+    if (el) {
+      const container = el.closest('[data-automation-id="questionItem"], [role="listitem"], .office-form-question') || el;
+      if (container) return container;
+    }
+  }
+
+  // 2. Query all question containers
+  const containers = Array.from(document.querySelectorAll(
+    '[data-automation-id="questionItem"], [role="listitem"], .office-form-question'
+  ));
+
+  const cleanSearchTitle = title.replace(/^\d+\.\s*/, '').trim().toLowerCase();
+
+  // Match by container title
+  let targetContainer = containers.find(c => {
+    const cTitle = scanner.extractTitle(c).toLowerCase();
+    const cTitleNoNum = cTitle.replace(/^\d+\.\s*/, '').trim();
+    if (cTitle === title.toLowerCase()) return true;
+    if (cTitleNoNum === cleanSearchTitle) return true;
+    if (title.toLowerCase().startsWith(cTitle) || cTitle.startsWith(title.toLowerCase())) return true;
+    return false;
+  }) || null;
+
+  // 3. Fallback: match by ordinal number e.g. "1."
+  if (!targetContainer) {
+    const match = title.match(/^(\d+)\./);
+    if (match) {
+      const ord = match[1] + '.';
+      targetContainer = containers.find(c => {
+        const ordEl = c.querySelector('[data-automation-id="questionOrdinal"], .-hY-219, .-hY-221');
+        return ordEl?.textContent?.trim() === ord;
+      }) || null;
+    }
+  }
+
+  if (!targetContainer) return null;
+
+  // Likert sub-row matching
+  if (title.includes(' - ')) {
+    const subTitle = title.split(' - ').slice(1).join(' - ').trim().toLowerCase();
+    const rows = Array.from(targetContainer.querySelectorAll(
+      '[data-automation-id="likerTableTr"], .office-form-likert-row, [role="row"], [role="radiogroup"]'
+    ));
+    const targetRow = rows.find(r => {
+      const statementEl = r.querySelector('[data-automation-id="likerStatementTd"], .office-form-likert-row-label, th');
+      const stText = statementEl?.textContent?.trim().toLowerCase() || '';
+      return stText === subTitle || stText.includes(subTitle);
+    });
+    if (targetRow) return targetRow;
+  }
+
+  return targetContainer;
+}
+
 async function findElementByRobustSelector(selector: string): Promise<HTMLElement | null> {
   if (!selector.startsWith('ROBUST|')) {
     return document.querySelector(selector) as HTMLElement;
@@ -160,236 +324,531 @@ async function findElementByRobustSelector(selector: string): Promise<HTMLElemen
   const title = parts[1];
   const type = parts[2];
   const indexStr = parts[3];
-  const index = parseInt(indexStr);
+  const index = parseInt(indexStr) || 0;
 
-  // Find all question containers
-  const containers = Array.from(document.querySelectorAll(
-    '[data-automation-id="questionItem"], [role="listitem"], .office-form-question'
-  ));
-
-  // Find the container that matches our title
-  let targetContainer = containers.find(c => {
-    const titleEl = c.querySelector(
-      '[data-automation-id="questionTitle"], .office-form-question-title, span[role="heading"]'
-    );
-    const containerTitle = titleEl?.textContent?.trim().replace(/\*$/, '').trim() || '';
-    return title.startsWith(containerTitle);
-  });
-
+  const targetContainer = findQuestionContainer(title);
   if (!targetContainer) return null;
 
-  // If it's a Likert row, narrow down to the specific row
-  if (title.includes(' - ')) {
-    const subTitle = title.split(' - ').slice(1).join(' - ').trim();
-    const rows = Array.from(targetContainer.querySelectorAll('.office-form-likert-row, [role="row"], [role="radiogroup"], [data-automation-id="likerSubQuestion"]'));
-    const targetRow = rows.find(r => {
-      const rowHeader = r.querySelector('.office-form-likert-row-label, [role="rowheader"], td:first-child, .-ta-471');
-      const headerText = rowHeader?.textContent?.trim().replace(/\s+$/, '') || '';
-      if (headerText === subTitle) return true;
-      if (r.getAttribute('aria-label')?.trim() === subTitle) return true;
-      
-      const firstRadio = r.querySelector('[role="radio"], input[type="radio"]');
-      if (firstRadio) {
-          const ariaLabel = firstRadio.getAttribute('aria-label') || '';
-          if (ariaLabel.startsWith(subTitle)) return true;
-      }
-      return false;
-    });
-    if (targetRow) targetContainer = targetRow;
+  // If Likert sub-row
+  if (type === 'likert' && title.includes(' - ')) {
+    const subTitle = title.split(' - ').slice(1).join(' - ').trim().toLowerCase();
+    const rows = Array.from(targetContainer.querySelectorAll(
+      '[data-automation-id="likerTableTr"], tr[role="radiogroup"]'
+    ));
+    const row = rows.find(r => {
+      const stEl = r.querySelector('[data-automation-id="likerStatementTd"], th');
+      return stEl?.textContent?.trim().toLowerCase().includes(subTitle);
+    }) || targetContainer;
+    const radios = Array.from(row.querySelectorAll(
+      '[data-automation-id="likerRadioTd"] label, [data-automation-id="likerRadioTd"] input, [role="radio"], input[type="radio"]'
+    ));
+    return (radios[index] || radios[0] || null) as HTMLElement;
   }
 
-  // Find the appropriate input element based on type and index
+  // Find candidate based on type
   let candidates: Element[];
   switch (type) {
     case 'radio':
-      candidates = Array.from(targetContainer.querySelectorAll('[role="radio"], input[type="radio"]'));
+      candidates = Array.from(targetContainer.querySelectorAll(
+        '[data-automation-id="choiceItem"] label, [data-automation-id="radio"], [role="radio"], input[type="radio"]'
+      ));
       break;
     case 'checkbox':
-      candidates = Array.from(targetContainer.querySelectorAll('[role="checkbox"], input[type="checkbox"]'));
+      candidates = Array.from(targetContainer.querySelectorAll(
+        '[data-automation-id="choiceItem"] label, [data-automation-id="checkbox"], [role="checkbox"], input[type="checkbox"]'
+      ));
       break;
     case 'dropdown':
-      candidates = Array.from(targetContainer.querySelectorAll('[role="combobox"], select, [data-automation-id="dropdownTitle"], .office-form-dropdown'));
+      candidates = Array.from(targetContainer.querySelectorAll(
+        '[role="combobox"], select, [data-automation-id="dropdownTitle"], .office-form-dropdown'
+      ));
       break;
     case 'rating':
-      candidates = Array.from(targetContainer.querySelectorAll('[data-automation-id="ratingItem"], .office-form-rating-item, button[aria-label], [role="radio"]'));
+      candidates = Array.from(targetContainer.querySelectorAll(
+        '[aria-label*="Star"], [data-automation-id="ratingItem"], [role="radio"][aria-posinset], .office-form-rating-item, button[aria-label]'
+      ));
+      break;
+    case 'nps':
+      candidates = Array.from(targetContainer.querySelectorAll(
+        '[data-automation-id="npsCell"] label, [data-automation-id="npsCell"] input, input[name*="nps-"]'
+      ));
       break;
     case 'ranking':
-      candidates = Array.from(targetContainer.querySelectorAll('[data-automation-id="rankingItem"], .office-form-ranking-item'));
+      candidates = Array.from(targetContainer.querySelectorAll(
+        '[data-automation-id="rankingItemContent"], .rank-item, [data-automation-id="rankingItem"]'
+      ));
       break;
     case 'date':
-      candidates = Array.from(targetContainer.querySelectorAll('input[type="date"], input[type="text"], input'));
+      candidates = Array.from(targetContainer.querySelectorAll(
+        '[data-automation-id="dateContainer"] input, input[aria-label="Date picker"], .ms-DatePicker input, input[type="date"], input[type="text"], input'
+      ));
       break;
     case 'textarea':
-      candidates = Array.from(targetContainer.querySelectorAll('textarea'));
+      candidates = Array.from(targetContainer.querySelectorAll(
+        'textarea, [data-automation-id="textInput"]'
+      ));
       break;
     default:
-      candidates = Array.from(targetContainer.querySelectorAll('input[type="text"], input:not([type]), input, textarea'));
+      candidates = Array.from(targetContainer.querySelectorAll(
+        '[data-automation-id="textInput"], input[type="text"], input:not([type]), input, textarea'
+      ));
       break;
   }
 
   return (candidates[index] || candidates[0] || null) as HTMLElement;
 }
 
-function findQuestionContainer(title: string): Element | null {
-  const containers = Array.from(document.querySelectorAll(
-    '[data-automation-id="questionItem"], [role="listitem"], .office-form-question'
-  ));
-  let targetContainer = containers.find(c => {
-    const titleEl = c.querySelector(
-      '[data-automation-id="questionTitle"], .office-form-question-title, span[role="heading"]'
-    );
-    const containerTitle = titleEl?.textContent?.trim().replace(/\*$/, '').trim() || '';
-    return title.startsWith(containerTitle);
-  }) || null;
-
-  if (!targetContainer) return null;
-
-  if (title.includes(' - ')) {
-    const subTitle = title.split(' - ').slice(1).join(' - ').trim();
-    const rows = Array.from(targetContainer.querySelectorAll('.office-form-likert-row, [role="row"], [role="radiogroup"]'));
-    const targetRow = rows.find(r => {
-      const rowHeader = r.querySelector('.office-form-likert-row-label, [role="rowheader"], td:first-child');
-      const headerText = rowHeader?.textContent?.trim() || '';
-      if (headerText === subTitle) return true;
-      if (r.getAttribute('aria-label')?.trim() === subTitle) return true;
-      
-      const firstRadio = r.querySelector('[role="radio"], input[type="radio"]');
-      if (firstRadio) {
-          const ariaLabel = firstRadio.getAttribute('aria-label') || '';
-          if (ariaLabel.startsWith(subTitle)) return true;
-      }
-      return false;
-    });
-    if (targetRow) return targetRow;
+async function findElementForQuestion(field: FormField, optionIndex: number = 0): Promise<HTMLElement | null> {
+  const container = findQuestionContainer(field.title, field.id || field.questionId);
+  if (!container) {
+    return findElementByRobustSelector(`ROBUST|${field.title}|${field.type}|${optionIndex}`);
   }
 
-  return targetContainer;
+  // If Likert sub-row
+  if (field.type === 'likert') {
+    const subTitle = field.title.includes(' - ') 
+      ? field.title.split(' - ').slice(1).join(' - ').trim().toLowerCase()
+      : field.title.trim().toLowerCase();
+
+    const rows = Array.from(container.querySelectorAll(
+      '[data-automation-id="likerTableTr"], tr[role="radiogroup"], .office-form-likert-row'
+    ));
+
+    // Try finding row by matching statement text or by id suffix (e.g. _1, _2)
+    let targetRow = rows.find(r => {
+      const stEl = r.querySelector('[data-automation-id="likerStatementTd"], .office-form-likert-row-label, th');
+      const stText = stEl?.textContent?.trim().toLowerCase() || '';
+      return stText === subTitle || stText.includes(subTitle) || subTitle.includes(stText);
+    });
+
+    if (!targetRow && field.id && field.id.includes('_')) {
+      const rowSuffix = parseInt(field.id.split('_').pop() || '0', 10);
+      if (rowSuffix > 0 && rowSuffix <= rows.length) {
+        targetRow = rows[rowSuffix - 1];
+      }
+    }
+
+    const row = targetRow || container;
+    const radios = Array.from(row.querySelectorAll(
+      '[data-automation-id="likerRadioTd"] label, [data-automation-id="likerRadioTd"] input, [role="radio"], input[type="radio"]'
+    ));
+    return (radios[optionIndex] || radios[0] || null) as HTMLElement;
+  }
+
+  switch (field.type) {
+    case 'radio': {
+      const candidates = Array.from(container.querySelectorAll(
+        '[data-automation-id="choiceItem"] label, [data-automation-id="choiceItem"], [data-automation-id="radio"], [role="radio"], input[type="radio"], .office-form-question-choice-item label'
+      ));
+      return (candidates[optionIndex] || candidates[0] || null) as HTMLElement;
+    }
+    case 'checkbox': {
+      const candidates = Array.from(container.querySelectorAll(
+        '[data-automation-id="choiceItem"] label, [data-automation-id="checkbox"], [role="checkbox"], input[type="checkbox"]'
+      ));
+      return (candidates[optionIndex] || candidates[0] || null) as HTMLElement;
+    }
+    case 'dropdown': {
+      const select = container.querySelector('[role="combobox"], select, [data-automation-id="dropdownTitle"], .office-form-dropdown');
+      return select as HTMLElement;
+    }
+    case 'rating': {
+      const candidates = Array.from(container.querySelectorAll(
+        '[aria-label*="Star"], [data-automation-id="ratingItem"], [role="radio"][aria-posinset], .office-form-rating-item, button[aria-label]'
+      ));
+      return (candidates[optionIndex] || candidates[0] || null) as HTMLElement;
+    }
+    case 'nps': {
+      const candidates = Array.from(container.querySelectorAll(
+        '[data-automation-id="npsCell"] label, [data-automation-id="npsCell"] input, input[name*="nps-"]'
+      ));
+      return (candidates[optionIndex] || candidates[0] || null) as HTMLElement;
+    }
+    case 'ranking': {
+      return container as HTMLElement;
+    }
+    case 'date': {
+      const input = container.querySelector(
+        '[data-automation-id="dateContainer"] input, input[aria-label="Date picker"], .ms-DatePicker input, input[type="date"], input[type="text"], input'
+      );
+      return input as HTMLElement;
+    }
+    case 'textarea': {
+      const ta = container.querySelector('textarea, [data-automation-id="textInput"]');
+      return ta as HTMLElement;
+    }
+    default: {
+      const input = container.querySelector(
+        '[data-automation-id="textInput"], input[type="text"], input:not([type]), input, textarea'
+      );
+      return input as HTMLElement;
+    }
+  }
 }
 
-// ─── Fill a single form ─────────────────────────────────────────────
+// ─── Question Filling Logic ─────────────────────────────────────────
 
-async function fillForm(recipe: FormRecipe, minDelay: number, maxDelay: number) {
+function isQuestionAnswered(container: Element): boolean {
+  // Likert
+  const likertRows = Array.from(container.querySelectorAll(
+    '[data-automation-id="likerTableTr"], tr[role="radiogroup"], .office-form-likert-row'
+  ));
+  if (likertRows.length > 0) {
+    return likertRows.every(row => {
+      const checked = row.querySelector('input[type="radio"]:checked, [role="radio"][aria-checked="true"]');
+      return !!checked;
+    });
+  }
+
+  // Radio buttons / Checkboxes
+  const checked = container.querySelectorAll(
+    'input[type="radio"]:checked, input[type="checkbox"]:checked, [role="radio"][aria-checked="true"], [role="checkbox"][aria-checked="true"], [data-automation-id="choiceItem"] [aria-checked="true"]'
+  );
+  if (checked.length > 0) return true;
+
+  // Dropdown
+  const select = container.querySelector('select') as HTMLSelectElement | null;
+  if (select && select.selectedIndex > 0) return true;
+
+  const dropdownText = container.querySelector('.office-form-dropdown, [role="combobox"]');
+  if (dropdownText && dropdownText.textContent?.trim() && !dropdownText.textContent.includes('Select your answer') && !dropdownText.textContent.includes('Choose')) {
+    return true;
+  }
+
+  // Text / Textarea
+  const textInput = container.querySelector(
+    '[data-automation-id="textInput"], textarea, input[type="text"], input:not([type])'
+  ) as HTMLInputElement | HTMLTextAreaElement | null;
+  if (textInput) {
+    return (textInput.value || '').trim().length > 0;
+  }
+
+  // Rating
+  const ratingItems = Array.from(container.querySelectorAll('[aria-checked="true"], [aria-pressed="true"], .office-form-rating-item-checked'));
+  if (ratingItems.length > 0) return true;
+
+  // NPS
+  const npsSelected = Array.from(container.querySelectorAll('[data-automation-id="npsCell"] input:checked, [data-automation-id="npsCell"] [aria-checked="true"]'));
+  if (npsSelected.length > 0) return true;
+
+  // Date
+  const dateInput = container.querySelector('[data-automation-id="dateContainer"] input, .ms-DatePicker input') as HTMLInputElement | null;
+  if (dateInput) {
+    return (dateInput.value || '').trim().length > 0;
+  }
+
+  return false;
+}
+
+async function fillSingleField(field: FormField, container: Element, currentSeed: number, minDelay: number, maxDelay: number) {
+  if (field.type === 'text' || field.type === 'textarea') {
+    const input = container.querySelector(
+      '[data-automation-id="textInput"], textarea, input[type="text"], input:not([type]), input'
+    ) as HTMLInputElement | HTMLTextAreaElement | null;
+    if (!input) throw new Error('Text input element not found');
+
+    const answer = await DataGenerator.generateAnswer(field, currentSeed);
+    entropy.feed(answer);
+    await Humanizer.simulateTyping(input, answer);
+
+  } else if (field.type === 'radio') {
+    const answer = await DataGenerator.generateAnswer(field, currentSeed);
+    entropy.feed(answer);
+    const optionIndex = parseInt(answer, 10);
+    const targetOpt = !isNaN(optionIndex) ? optionIndex : 0;
+
+    const choiceContainers = Array.from(container.querySelectorAll(
+      '[data-automation-id="choiceItem"], .office-form-question-choice-item, .office-form-choice-item'
+    ));
+
+    let element: HTMLElement | null = null;
+    if (choiceContainers.length > 0) {
+      const targetChoice = choiceContainers[targetOpt] || choiceContainers[0];
+      element = (targetChoice.querySelector('label, input, [role="radio"]') || targetChoice) as HTMLElement;
+    } else {
+      const direct = Array.from(container.querySelectorAll('label, [role="radio"], input[type="radio"]'));
+      element = (direct[targetOpt] || direct[0] || null) as HTMLElement;
+    }
+
+    if (element) {
+      await Humanizer.simulateMouseClick(element);
+    } else {
+      throw new Error(`Radio option ${targetOpt} not found`);
+    }
+
+  } else if (field.type === 'likert') {
+    const rows = Array.from(container.querySelectorAll(
+      '[data-automation-id="likerTableTr"], tr[role="radiogroup"], .office-form-likert-row'
+    ));
+
+    if (rows.length > 0) {
+      const subTitle = field.title.includes(' - ')
+        ? field.title.split(' - ').slice(1).join(' - ').trim().toLowerCase()
+        : field.title.trim().toLowerCase();
+
+      let targetRow = rows.find(r => {
+        const stEl = r.querySelector('[data-automation-id="likerStatementTd"], .office-form-likert-row-label, th');
+        const stText = stEl?.textContent?.trim().toLowerCase() || '';
+        return stText === subTitle || stText.includes(subTitle) || subTitle.includes(stText);
+      });
+
+      if (!targetRow && field.id && field.id.includes('_')) {
+        const rowSuffix = parseInt(field.id.split('_').pop() || '0', 10);
+        if (rowSuffix > 0 && rowSuffix <= rows.length) targetRow = rows[rowSuffix - 1];
+      }
+
+      const row = targetRow || rows[0];
+      const answer = await DataGenerator.generateAnswer(field, currentSeed);
+      entropy.feed(answer);
+
+      let optIdx = parseInt(answer, 10);
+      if (isNaN(optIdx) && field.options) {
+        const matched = field.options.findIndex(o => o.trim().toLowerCase() === answer.trim().toLowerCase());
+        optIdx = matched !== -1 ? matched : 0;
+      }
+      const targetOpt = (!isNaN(optIdx) && optIdx >= 0) ? optIdx : 0;
+
+      const cells = Array.from(row.querySelectorAll('[data-automation-id="likerRadioTd"], td'));
+      let btn: HTMLElement | null = null;
+      if (cells.length > 0) {
+        const targetCell = cells[targetOpt] || cells[0];
+        btn = (targetCell.querySelector('label, [role="radio"], input[type="radio"]') || targetCell) as HTMLElement;
+      } else {
+        const radios = Array.from(row.querySelectorAll('[role="radio"], input[type="radio"]'));
+        btn = (radios[targetOpt] || radios[0]) as HTMLElement;
+      }
+      if (btn) await Humanizer.simulateMouseClick(btn);
+    }
+
+  } else if (field.type === 'checkbox') {
+    const answer = await DataGenerator.generateAnswer(field, currentSeed);
+    entropy.feed(answer);
+    const indices = answer.split(',').map(s => parseInt(s.trim(), 10)).filter(n => !isNaN(n));
+    const choiceContainers = Array.from(container.querySelectorAll(
+      '[data-automation-id="choiceItem"], .office-form-question-choice-item, .office-form-choice-item'
+    ));
+
+    for (const idx of (indices.length > 0 ? indices : [0])) {
+      let element: HTMLElement | null = null;
+      if (choiceContainers.length > 0) {
+        const targetChoice = choiceContainers[idx] || choiceContainers[0];
+        element = (targetChoice.querySelector('label, input, [role="checkbox"]') || targetChoice) as HTMLElement;
+      } else {
+        const direct = Array.from(container.querySelectorAll('label, [role="checkbox"], input[type="checkbox"]'));
+        element = (direct[idx] || direct[0] || null) as HTMLElement;
+      }
+      if (element) {
+        await Humanizer.simulateMouseClick(element);
+        await waitMs(100);
+      }
+    }
+
+  } else if (field.type === 'dropdown') {
+    const answer = await DataGenerator.generateAnswer(field, currentSeed);
+    entropy.feed(answer);
+    let optIdx = parseInt(answer, 10);
+    if (isNaN(optIdx) && field.options) {
+      const matched = field.options.findIndex(o => o.trim().toLowerCase() === answer.trim().toLowerCase());
+      optIdx = matched !== -1 ? matched : 0;
+    }
+    await Humanizer.simulateDropdownSelect(container as HTMLElement, isNaN(optIdx) ? 0 : optIdx);
+
+  } else if (field.type === 'rating') {
+    const answer = await DataGenerator.generateAnswer(field, currentSeed);
+    entropy.feed(answer);
+    const ratingIdx = parseInt(answer, 10);
+    await Humanizer.simulateRating(container as HTMLElement, isNaN(ratingIdx) ? 0 : ratingIdx);
+
+  } else if (field.type === 'nps') {
+    const answer = await DataGenerator.generateAnswer(field, currentSeed);
+    entropy.feed(answer);
+    await Humanizer.simulateNPS(container as HTMLElement, answer);
+
+  } else if (field.type === 'date') {
+    let answer = await DataGenerator.generateAnswer(field, currentSeed);
+    if (answer.toLowerCase() === 'today') {
+      const now = new Date();
+      const day = String(now.getDate()).padStart(2, '0');
+      const month = String(now.getMonth() + 1).padStart(2, '0');
+      const year = now.getFullYear();
+      answer = `${day}/${month}/${year}`;
+    }
+    entropy.feed(answer);
+    await Humanizer.simulateDateInput(container as HTMLElement, answer);
+
+  } else if (field.type === 'ranking') {
+    const answer = await DataGenerator.generateAnswer(field, currentSeed);
+    entropy.feed(answer);
+    const order = answer.split(',').map(s => parseInt(s.trim(), 10)).filter(n => !isNaN(n));
+    if (order.length > 0) {
+      await Humanizer.simulateRanking(container as HTMLElement, order);
+    }
+  }
+
+  await Humanizer.sleep(minDelay, maxDelay);
+}
+
+/**
+ * Fill all questions currently visible on the page.
+ * Handles dynamic/conditional questions that appear after answering preceding questions.
+ * Validates that every question on the page is answered before allowing navigation to the next page.
+ */
+async function fillCurrentPage(recipe: FormRecipe, minDelay: number, maxDelay: number): Promise<boolean> {
+  const maxPasses = 5; // Support up to 5 tiers of conditional branching questions on one page
   let currentSeed = entropy.getSeed();
   DataGenerator.generatePersona(currentSeed);
 
-  // Group fields by question title to avoid duplicate processing
-  const questionGroups = new Map<string, FormField[]>();
-  for (const field of recipe.fields) {
-    if (!field.enabled) continue;
-    const existing = questionGroups.get(field.title) || [];
-    existing.push(field);
-    questionGroups.set(field.title, existing);
-  }
+  for (let pass = 0; pass < maxPasses; pass++) {
+    if (automationStopped) return false;
 
-  // ── Async AI Prefetch: generate all text answers in parallel ──
-  const aiAnswers = new Map<string, Promise<string>>();
-  for (const [title, fields] of questionGroups) {
-    const first = fields[0];
-    if ((first.type === 'text' || first.type === 'textarea') && first.useAI) {
-      const fieldSeed = currentSeed + title.length * 0.001;
-      aiAnswers.set(title, DataGenerator.generateAnswer(first, fieldSeed));
+    // 1. Find all question containers currently present & visible in the DOM
+    const allContainers = Array.from(document.querySelectorAll(
+      '[data-automation-id="questionItem"], [role="listitem"], .office-form-question'
+    )).filter(c => {
+      const style = window.getComputedStyle(c);
+      return style.display !== 'none' && style.visibility !== 'hidden' && (c as HTMLElement).offsetParent !== null;
+    });
+
+    if (allContainers.length === 0) {
+      log('info', 'No question containers visible on current view.');
+      return true;
     }
-  }
 
-  for (const [title, fields] of questionGroups) {
-    if (automationStopped) break;
+    let answeredAny = false;
 
-    const firstField = fields[0];
-    log('info', `Filling: "${title}" (${firstField.type})`);
+    for (let i = 0; i < allContainers.length; i++) {
+      if (automationStopped) return false;
 
-    try {
-      if (firstField.type === 'text' || firstField.type === 'textarea') {
-        const element = await findElementByRobustSelector(firstField.id);
-        if (!element) {
-          log('warn', `Field not found: "${title}"`);
-          continue;
-        }
-        // Use prefetched AI answer if available, else generate now
-        const answer = aiAnswers.has(title) 
-          ? await aiAnswers.get(title)! 
-          : await DataGenerator.generateAnswer(firstField, currentSeed);
-        entropy.feed(answer);
-        currentSeed = entropy.getSeed();
-        await Humanizer.simulateTyping(element as HTMLInputElement, answer);
+      const container = allContainers[i];
+      const title = scanner.extractTitle(container);
+      const questionId = scanner.extractQuestionId(container) || container.id || '';
 
-      } else if (firstField.type === 'radio' || firstField.type === 'likert') {
-        const answer = await DataGenerator.generateAnswer(firstField, currentSeed);
-        entropy.feed(answer);
-        currentSeed = entropy.getSeed();
-        const optionIndex = parseInt(answer) || 0;
-        const targetField = fields[optionIndex] || fields[Math.floor(Math.random() * fields.length)];
-        const element = await findElementByRobustSelector(targetField.id);
-        if (element) {
-          await Humanizer.simulateMouseClick(element);
-        } else {
-          log('warn', `${firstField.type} option not found for: "${title}"`);
-        }
-
-      } else if (firstField.type === 'checkbox') {
-        const answer = await DataGenerator.generateAnswer(firstField, currentSeed);
-        entropy.feed(answer);
-        currentSeed = entropy.getSeed();
-        const indices = answer.split(',').map(Number);
-        for (const idx of indices) {
-          const targetField = fields[idx] || fields[0];
-          const element = await findElementByRobustSelector(targetField.id);
-          if (element) {
-            await Humanizer.simulateMouseClick(element);
-            await Humanizer.sleep(100, 300);
-          }
-        }
-
-      } else if (firstField.type === 'dropdown') {
-        const container = findQuestionContainer(title);
-        if (container) {
-          const answer = await DataGenerator.generateAnswer(firstField, currentSeed);
-          entropy.feed(answer);
-          currentSeed = entropy.getSeed();
-          const optionIndex = parseInt(answer) || 0;
-          await Humanizer.simulateDropdownSelect(container, optionIndex);
-        }
-
-      } else if (firstField.type === 'rating') {
-        const container = findQuestionContainer(title);
-        if (container) {
-          const answer = await DataGenerator.generateAnswer(firstField, currentSeed);
-          entropy.feed(answer);
-          currentSeed = entropy.getSeed();
-          const ratingIndex = parseInt(answer) || 0;
-          await Humanizer.simulateRating(container, ratingIndex);
-        }
-
-      } else if (firstField.type === 'date') {
-        const container = findQuestionContainer(title);
-        if (container) {
-          const answer = await DataGenerator.generateAnswer(firstField, currentSeed);
-          entropy.feed(answer);
-          currentSeed = entropy.getSeed();
-          await Humanizer.simulateDateInput(container, answer);
-        }
-
-      } else if (firstField.type === 'ranking') {
-        const container = findQuestionContainer(title);
-        if (container) {
-          const answer = await DataGenerator.generateAnswer(firstField, currentSeed);
-          entropy.feed(answer);
-          currentSeed = entropy.getSeed();
-          const order = answer.split(',').map(Number);
-          await Humanizer.simulateRanking(container, order);
-        }
-
-      } else if (firstField.type === 'file') {
-        log('warn', `Skipping file upload: "${title}"`);
+      // Check if already answered
+      if (isQuestionAnswered(container)) {
         continue;
       }
 
-      // Pause between fields
-      await Humanizer.sleep(minDelay, maxDelay);
+      // Check if this container is a Likert Grid (multiple statement rows)
+      const likertRows = Array.from(container.querySelectorAll(
+        '[data-automation-id="likerTableTr"], tr[role="radiogroup"], .office-form-likert-row'
+      ));
 
-    } catch (err: any) {
-      log('error', `Error filling "${title}": ${err.message}`);
+      if (likertRows.length > 0) {
+        log('info', `Answering Likert Grid (${likertRows.length} statements): "${title}"`);
+        const subFields = recipe.fields.filter(f =>
+          f.type === 'likert' && (
+            (f.id && questionId && (f.id === questionId || f.id.startsWith(questionId + '_'))) ||
+            (f.questionId && questionId && (f.questionId === questionId || f.questionId.startsWith(questionId + '_'))) ||
+            (title && f.title.toLowerCase().includes(title.toLowerCase()))
+          )
+        );
+
+        for (let rIdx = 0; rIdx < likertRows.length; rIdx++) {
+          if (automationStopped) return false;
+          const row = likertRows[rIdx];
+          const isRowAnswered = row.querySelector('input[type="radio"]:checked, [role="radio"][aria-checked="true"]') !== null;
+          if (isRowAnswered) continue;
+
+          const stEl = row.querySelector('[data-automation-id="likerStatementTd"], .office-form-likert-row-label, th');
+          const stText = stEl?.textContent?.trim() || '';
+
+          // Match subField
+          let subField = subFields.find(f => {
+            if (stText && (f.title.toLowerCase().includes(stText.toLowerCase()) || stText.toLowerCase().includes(f.title.toLowerCase()))) return true;
+            if (f.id && f.id.endsWith(`_${rIdx + 1}`)) return true;
+            return false;
+          }) || subFields[rIdx];
+
+          if (!subField) {
+            subField = {
+              id: `${questionId}_${rIdx + 1}`,
+              type: 'likert',
+              title: `${title} - ${stText || `Statement ${rIdx + 1}`}`,
+              required: true,
+              enabled: true,
+              useAI: false,
+            };
+          }
+
+          if (!subField.enabled) continue;
+
+          try {
+            const answer = await DataGenerator.generateAnswer(subField, currentSeed + rIdx * 0.17);
+            entropy.feed(answer);
+
+            const cells = Array.from(row.querySelectorAll('[data-automation-id="likerRadioTd"], td'));
+            let optIdx = parseInt(answer, 10);
+            if (isNaN(optIdx) && subField.options) {
+              const matched = subField.options.findIndex(o => o.trim().toLowerCase() === answer.trim().toLowerCase());
+              optIdx = matched !== -1 ? matched : 0;
+            }
+            const targetOpt = (!isNaN(optIdx) && optIdx >= 0) ? optIdx : 0;
+
+            let clickTarget: HTMLElement | null = null;
+            if (cells.length > 0) {
+              const targetCell = cells[targetOpt] || cells[0];
+              clickTarget = (targetCell.querySelector('label, [role="radio"], input[type="radio"]') || targetCell) as HTMLElement;
+            } else {
+              const radios = Array.from(row.querySelectorAll('[role="radio"], input[type="radio"]'));
+              clickTarget = (radios[targetOpt] || radios[0] || null) as HTMLElement;
+            }
+
+            if (clickTarget) {
+              await Humanizer.simulateMouseClick(clickTarget);
+              answeredAny = true;
+              await waitMs(Humanizer.entropyDisabled ? 20 : 75);
+            }
+          } catch (err: any) {
+            log('warn', `Failed filling Likert statement ${rIdx + 1}: ${err.message}`);
+          }
+        }
+        await Humanizer.sleep(minDelay, maxDelay);
+        continue;
+      }
+
+      // Standard single-question handling
+      let field = recipe.fields.find(f => 
+        (f.id && questionId && f.id === questionId) ||
+        (f.questionId && questionId && f.questionId === questionId) ||
+        (title && f.title.toLowerCase().trim() === title.toLowerCase().trim()) ||
+        (title && f.title.toLowerCase().includes(title.toLowerCase())) ||
+        (title && title.toLowerCase().includes(f.title.toLowerCase()))
+      );
+
+      // If not found in pre-scanned recipe, dynamically analyze this field on the fly
+      if (!field) {
+        log('info', `Dynamic question detected: "${title || `Question ${i + 1}`}"`);
+        const detected = scanner.analyzeContainer(container, i);
+        field = detected[0];
+      }
+
+      if (!field || !field.enabled) continue;
+
+      log('info', `Answering: "${field.title}" (${field.type})`);
+
+      try {
+        await fillSingleField(field, container, currentSeed, minDelay, maxDelay);
+        answeredAny = true;
+        await waitMs(150); // allow dynamic conditional questions to render in DOM
+      } catch (err: any) {
+        log('warn', `Failed filling "${field.title}": ${err.message}`);
+      }
+    }
+
+    // Check if any unanswered questions remain on the page
+    const remainingUnanswered = allContainers.filter(c => !isQuestionAnswered(c));
+    if (remainingUnanswered.length === 0) {
+      log('success', `All ${allContainers.length} question(s) on current page answered.`);
+      break;
+    }
+
+    if (!answeredAny) {
+      log('warn', `${remainingUnanswered.length} question(s) on current page could not be answered automatically.`);
+      break;
     }
   }
+
+  return true;
 }
 
 // ─── Multi-Submission Loop ──────────────────────────────────────────
@@ -426,7 +885,15 @@ async function runAutomationLoop(recipe: FormRecipe, totalSubmissions: number, m
     });
 
     try {
-      // If we're on the "Thank You" page, click "Submit another response"
+      // 1. Check if on Landing Page ("Start now")
+      const isStartPage = scanner.checkAndClickStartPage();
+      if (isStartPage) {
+        log('info', 'Clicked "Start now" on cover page...');
+        await waitMs(fastMode ? 800 : 1500);
+        await waitForFormReady();
+      }
+
+      // 2. If on Thank You page, click "Submit another response"
       const isThankYou = await detectThankYouPage();
       if (isThankYou) {
         log('info', 'On "Thank You" page. Clicking "Submit another response"...');
@@ -440,41 +907,61 @@ async function runAutomationLoop(recipe: FormRecipe, totalSubmissions: number, m
       }
 
       let pageComplete = false;
-      while (!pageComplete && !automationStopped) {
-        // Fill what's on the current page
-        await fillForm(recipe, minDelay, maxDelay);
+      let pageNum = 1;
+      const maxPages = 30;
+
+      while (!pageComplete && !automationStopped && pageNum <= maxPages) {
+        log('info', `── Processing Page ${pageNum} ──`);
+
+        // 1. Fill all questions visible on this page (including newly spawned conditional questions)
+        await fillCurrentPage(recipe, minDelay, maxDelay);
         if (automationStopped) break;
 
-        // Check for "Next" vs "Submit"
+        // 2. Check for Next button vs Submit button
         const nextBtn = (
           document.querySelector('button[data-automation-id="nextButton"]') ||
-          Array.from(document.querySelectorAll('button')).find(b => b.textContent?.includes('Next'))
+          document.querySelector('button[data-automation-id="pageNextButton"]') ||
+          Array.from(document.querySelectorAll('button')).find(b => {
+            const t = b.textContent?.trim().toLowerCase() || '';
+            const aria = b.getAttribute('aria-label')?.toLowerCase() || '';
+            return t === 'next' || aria === 'next' || t.includes('next');
+          })
         ) as HTMLElement | null;
 
         const submitBtn = (
           document.querySelector('button[data-automation-id="submitButton"]') ||
           document.querySelector('.office-form-bottom-button') ||
-          Array.from(document.querySelectorAll('button')).find(b => b.textContent?.includes('Submit'))
+          Array.from(document.querySelectorAll('button')).find(b => {
+            const t = b.textContent?.trim().toLowerCase() || '';
+            const aria = b.getAttribute('aria-label')?.toLowerCase() || '';
+            return t === 'submit' || aria === 'submit' || t.includes('submit');
+          })
         ) as HTMLElement | null;
 
-        if (nextBtn && (!submitBtn || nextBtn.offsetParent !== null)) {
-          log('info', 'Multi-step: Clicking Next...');
-          await Humanizer.simulateMouseClick(nextBtn);
-          await waitMs(1000); // Wait for validation to trigger
+        const isSubmitVisible = !!(submitBtn && (submitBtn.offsetParent !== null || window.getComputedStyle(submitBtn).display !== 'none'));
+        const isNextVisible = !!(nextBtn && (nextBtn.offsetParent !== null || window.getComputedStyle(nextBtn).display !== 'none'));
 
-          // CHECK FOR ERRORS
-          const errors = await detectErrors();
-          if (errors.length > 0) {
-            log('warn', `Validation errors found: ${errors.join(', ')}`);
-            log('info', 'Attempting emergency refill of missed fields...');
-            await fillForm(recipe, minDelay, maxDelay);
-            await waitMs(500);
+        if (isNextVisible && !isSubmitVisible) {
+          log('info', `Page ${pageNum} complete. Clicking Next...`);
+          await Humanizer.simulateMouseClick(nextBtn);
+          await waitMs(fastMode ? 600 : 1200);
+
+          // 3. Check for blocking validation error after clicking Next
+          let errors = await detectErrors();
+          let retryCount = 0;
+          while (errors.length > 0 && retryCount < 3 && !automationStopped) {
+            log('warn', `Validation error: ${errors.join(' | ')}`);
+            log('info', 'Refilling missing/unanswered questions on page...');
+            await fillCurrentPage(recipe, minDelay, maxDelay);
+            await waitMs(400);
             await Humanizer.simulateMouseClick(nextBtn);
-            await waitMs(fastMode ? 800 : 2000);
-          } else {
-            await waitMs(fastMode ? 800 : 2000);
+            await waitMs(fastMode ? 600 : 1200);
+            errors = await detectErrors();
+            retryCount++;
           }
-          await waitForFormReady();
+
+          await waitForFormReady(5000);
+          pageNum++;
         } else {
           pageComplete = true;
         }
@@ -493,15 +980,12 @@ async function runAutomationLoop(recipe: FormRecipe, totalSubmissions: number, m
 
       const submitted = await Humanizer.findAndClickSubmit();
       if (submitted) {
-        // Wait a moment for validation errors to potentially appear
         await waitMs(1500);
         const errors = await detectErrors();
         
         if (errors.length > 0) {
-          log('error', `Submission failed due to validation: ${errors.join(' | ')}`);
+          log('error', `Validation errors on submit: ${errors.join(' | ')}`);
           failureCount++;
-          // Optional: Try one emergency refill pass and click submit again?
-          // For now, we'll just log it as a failure to avoid infinite loops
         } else {
           successCount++;
           log('success', `Submission ${submissionNum} completed`);
@@ -514,7 +998,6 @@ async function runAutomationLoop(recipe: FormRecipe, totalSubmissions: number, m
           status: 'waiting',
         });
 
-        // If more submissions remain, wait for thank-you page then restart
         if (submissionNum < totalSubmissions && !automationStopped) {
           log('info', 'Waiting for confirmation page...');
           await waitForThankYouPage(fastMode ? 5000 : 10000);
@@ -522,15 +1005,12 @@ async function runAutomationLoop(recipe: FormRecipe, totalSubmissions: number, m
           log('info', 'Clicking "Submit another response"...');
           const clicked = await clickSubmitAnother();
           if (!clicked) {
-            log('warn', '"Submit another response" not found. Navigating to form URL...');
+            log('warn', 'Reloading form URL...');
             window.location.href = recipe.url || window.location.href;
             await waitMs(fastMode ? 2000 : 5000);
           }
 
-          // Wait for form to be ready
           await waitForFormReady();
-          
-          // Brief pause between submissions
           await waitMs(fastMode ? 300 : 1500);
         }
       } else {
@@ -554,9 +1034,8 @@ async function runAutomationLoop(recipe: FormRecipe, totalSubmissions: number, m
         status: 'waiting',
       });
 
-      // Try to recover
       if (submissionNum < totalSubmissions && !automationStopped) {
-        log('info', 'Recovery: navigating to form URL...');
+        log('info', 'Recovery: reloading form URL...');
         window.location.href = recipe.url || window.location.href;
         await waitMs(fastMode ? 3000 : 6000);
         await waitForFormReady();
@@ -565,7 +1044,6 @@ async function runAutomationLoop(recipe: FormRecipe, totalSubmissions: number, m
   }
 
   automationRunning = false;
-
   const finalStatus = automationStopped ? 'paused' : 'done';
   log('success', `Automation complete: ${successCount} succeeded, ${failureCount} failed`);
 
@@ -577,24 +1055,27 @@ async function runAutomationLoop(recipe: FormRecipe, totalSubmissions: number, m
   });
 }
 
-// ── Helper: fixed-time wait (not affected by entropyDisabled) ──
 function waitMs(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-// ── Detect if we're on the Thank You page ──
 async function detectThankYouPage(): Promise<boolean> {
   return !!(
     document.querySelector('[data-automation-id="thankYouMessage"]') ||
-    document.querySelector('[class*="thank"]') ||
-    Array.from(document.querySelectorAll('div, span')).find(
-      el => el.textContent?.includes('Your response was submitted') || 
-            el.textContent?.includes('Thank you!')
+    document.querySelector('[data-automation-id="submitAnother"]') ||
+    document.querySelector('img[src*="checkmark.png"]') ||
+    document.querySelector('[data-automation-id="saveAndEditButton"]') ||
+    Array.from(document.querySelectorAll('div, span, h1, h2')).find(
+      el => {
+        const text = el.textContent?.toLowerCase() || '';
+        return text.includes('your response has been submitted') || 
+               text.includes('thank you for participating') ||
+               text.includes('your response was submitted');
+      }
     )
   );
 }
 
-// ── Wait for Thank You page to appear ──
 async function waitForThankYouPage(maxWait = 10000): Promise<void> {
   const start = Date.now();
   while (Date.now() - start < maxWait) {
@@ -604,35 +1085,45 @@ async function waitForThankYouPage(maxWait = 10000): Promise<void> {
   log('warn', 'Thank you page not detected within timeout');
 }
 
-// ── Click "Submit another response" with robust selectors ──
 async function clickSubmitAnother(): Promise<boolean> {
-  // Wait a moment for the page to render
   await waitMs(500);
 
-  const link = (
-    document.querySelector('[data-automation-id="submitAnother"]') ||
-    document.querySelector('a[data-automation-id="submitAnotherResponse"]') ||
-    document.querySelector('.office-form-submit-another-response') ||
-    Array.from(document.querySelectorAll('a, button, [role="link"], [role="button"], span')).find(
-      el => {
-        const text = el.textContent?.toLowerCase() || '';
-        return text.includes('submit another response') || text.includes('another response');
-      }
-    )
-  ) as HTMLElement | null;
-
-  if (link) {
-    link.click();
-    // Wait for navigation/reload
+  // 1. Precise MS Forms element matching: <div role="link"><span data-automation-id="submitAnother">Submit another response</span></div>
+  const submitAnotherSpan = document.querySelector('[data-automation-id="submitAnother"], [data-automation-id="submitAnotherResponse"]') as HTMLElement | null;
+  if (submitAnotherSpan) {
+    const parentLink = (submitAnotherSpan.closest('[role="link"], [tabindex="0"], a, div') || submitAnotherSpan) as HTMLElement;
+    
+    // Dispatch mouse events on both parent and span
+    for (const target of [parentLink, submitAnotherSpan]) {
+      try {
+        target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, view: window }));
+        target.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, view: window }));
+        target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+        target.click();
+      } catch {}
+    }
     await waitMs(2000);
     return true;
   }
+
+  // 2. Query any role="link", a, button containing "submit another"
+  const candidate = Array.from(document.querySelectorAll('[role="link"], a, button, div[tabindex="0"], span')).find(el => {
+    const text = el.textContent?.trim().toLowerCase() || '';
+    return text.includes('submit another response') || text === 'submit another response';
+  }) as HTMLElement | null;
+
+  if (candidate) {
+    candidate.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, view: window }));
+    candidate.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, view: window }));
+    candidate.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+    candidate.click();
+    await waitMs(2000);
+    return true;
+  }
+
   return false;
 }
 
-/**
- * Wait for the form to be ready (DOM loaded, question containers present).
- */
 async function waitForFormReady(maxWait = 15000): Promise<void> {
   const start = Date.now();
   while (Date.now() - start < maxWait) {
@@ -640,25 +1131,21 @@ async function waitForFormReady(maxWait = 15000): Promise<void> {
       '[data-automation-id="questionItem"], [role="listitem"], .office-form-question, [data-automation-id="sectionTitle"]'
     );
     if (containers.length > 0) {
-      await Humanizer.sleep(200, 400); // Faster buffer
+      await Humanizer.sleep(200, 400);
       return;
     }
-    await Humanizer.sleep(200, 300); // Faster poll
+    await Humanizer.sleep(200, 300);
   }
-  log('warn', 'Form took too long to load — proceeding anyway');
+  log('warn', 'Form load timeout — proceeding anyway');
 }
-/**
- * Detect validation errors on the current page.
- */
+
 async function detectErrors(): Promise<string[]> {
   const errors: string[] = [];
   
-  // 1. Question-level errors (missing required, etc)
   const questionErrors = document.querySelectorAll('[data-automation-id="validationError"], .office-form-question-error');
   questionErrors.forEach(el => {
     const text = el.textContent?.trim();
     if (text) {
-      // Find parent question title to give better context
       const container = el.closest('[data-automation-id="questionItem"], .office-form-question');
       const titleEl = container?.querySelector('[data-automation-id="questionTitle"], .office-form-question-title, span[role="heading"]');
       const title = titleEl?.textContent?.trim().replace(/^\d+\.\s*/, '').replace(/\*$/, '').trim() || 'Question';
@@ -666,7 +1153,6 @@ async function detectErrors(): Promise<string[]> {
     }
   });
 
-  // 2. Global submit error block
   const globalError = document.querySelector('[data-automation-id="submitError"], .office-form-bottom-error');
   if (globalError) {
     const text = globalError.textContent?.trim();
@@ -675,7 +1161,6 @@ async function detectErrors(): Promise<string[]> {
     }
   }
 
-  // 3. Fallback: check for elements with red color or alert roles that might be errors
   if (errors.length === 0) {
     const alerts = document.querySelectorAll('[role="alert"]');
     alerts.forEach(al => {

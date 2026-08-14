@@ -30,8 +30,9 @@ export interface FormRecipe {
 
 export interface FormField {
   id: string;
-  type: 'text' | 'textarea' | 'radio' | 'checkbox' | 'dropdown' | 'date' | 'rating' | 'ranking' | 'file' | 'likert';
+  type: 'text' | 'textarea' | 'radio' | 'checkbox' | 'dropdown' | 'date' | 'rating' | 'ranking' | 'file' | 'likert' | 'nps';
   title: string;
+  questionId?: string;
   required: boolean;
   options?: string[];
   placeholder?: string;

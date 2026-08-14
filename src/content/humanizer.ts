@@ -67,29 +67,45 @@ export class Humanizer {
       element.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
       element.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0 }));
       element.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0 }));
-      await new Promise(r => setTimeout(r, 30)); // minimal wait for event processing
+      try { element.click(); } catch {}
+      
+      const innerInput = element.querySelector('input') || (element.tagName === 'INPUT' ? element : null) as HTMLInputElement | null;
+      if (innerInput && (innerInput.type === 'radio' || innerInput.type === 'checkbox')) {
+        innerInput.checked = true;
+        innerInput.dispatchEvent(new Event('input', { bubbles: true }));
+        innerInput.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      await new Promise(r => setTimeout(r, 40));
       return;
     }
 
     // Normal mode: full human simulation
     const scrollBehavior = Math.random() > 0.3 ? 'smooth' : 'auto';
     element.scrollIntoView({ behavior: scrollBehavior as ScrollBehavior, block: 'center' });
-    await this.sleep(200, 600);
+    await this.sleep(150, 400);
 
     // Move cursor along Bézier path to element
     await this.simulateMousePath(element);
 
     // Mouse event sequence
     element.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
-    await this.sleep(30, 120);
-    element.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
     await this.sleep(20, 80);
+    element.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+    await this.sleep(20, 60);
     element.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
-    await this.sleep(40, 110);
+    await this.sleep(30, 90);
     element.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0 }));
     element.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0 }));
+    try { element.click(); } catch {}
 
-    await this.sleep(80, 250);
+    const innerInput = element.querySelector('input') || (element.tagName === 'INPUT' ? element : null) as HTMLInputElement | null;
+    if (innerInput && (innerInput.type === 'radio' || innerInput.type === 'checkbox')) {
+      innerInput.checked = true;
+      innerInput.dispatchEvent(new Event('input', { bubbles: true }));
+      innerInput.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+
+    await this.sleep(60, 180);
   }
 
   // ─── Typing ──────────────────────────────────────────────────────────
@@ -222,11 +238,50 @@ export class Humanizer {
    * Simulate clicking a rating value (star or number).
    */
   static async simulateRating(container: Element, ratingIndex: number) {
+    const targetByPos = container.querySelector(`[aria-posinset="${ratingIndex + 1}"]`) as HTMLElement | null;
+    if (targetByPos) {
+      await this.simulateMouseClick(targetByPos);
+      return;
+    }
+
     const items = container.querySelectorAll(
-      '[data-automation-id="ratingItem"], .office-form-rating-item, button[aria-label], [role="radio"]'
+      '[aria-label*="Star"], [data-automation-id="ratingItem"], [role="radio"], .office-form-rating-item, button[aria-label]'
     );
     if (items[ratingIndex]) {
       await this.simulateMouseClick(items[ratingIndex] as HTMLElement);
+    }
+  }
+
+  // ─── Net Promoter Score® (NPS) ────────────────────────────────────────
+
+  /**
+   * Simulate selecting a Net Promoter Score (0-10).
+   */
+  static async simulateNPS(container: Element, score: number | string) {
+    const scoreStr = String(score).trim();
+    
+    // Try finding by ID / value / aria-label
+    const input = (
+      container.querySelector(`[data-automation-id="npsCell"] input[value="${scoreStr}"]`) ||
+      container.querySelector(`input[id$="-${scoreStr}"]`) ||
+      container.querySelector(`input[aria-label="${scoreStr}"]`)
+    ) as HTMLElement | null;
+
+    if (input) {
+      const label = container.querySelector(`label[for="${input.id}"]`) as HTMLElement | null;
+      if (label) {
+        await this.simulateMouseClick(label);
+      } else {
+        await this.simulateMouseClick(input);
+      }
+      return;
+    }
+
+    // Fallback: nth cell in NPS container
+    const cells = container.querySelectorAll('[data-automation-id="npsCell"]');
+    const idx = parseInt(scoreStr) || 0;
+    if (cells[idx]) {
+      await this.simulateMouseClick(cells[idx] as HTMLElement);
     }
   }
 
@@ -236,7 +291,12 @@ export class Humanizer {
    * Simulate entering a date into a date field.
    */
   static async simulateDateInput(container: Element, dateString: string) {
-    const input = container.querySelector('input[type="date"], input[type="text"], input') as HTMLInputElement | null;
+    const input = (
+      container.querySelector('[data-automation-id="dateContainer"] input') ||
+      container.querySelector('input[aria-label="Date picker"]') ||
+      container.querySelector('.ms-DatePicker input') ||
+      container.querySelector('input[type="date"], input[type="text"], input')
+    ) as HTMLInputElement | null;
     if (input) {
       await this.simulateTyping(input, dateString);
     }
@@ -245,23 +305,17 @@ export class Humanizer {
   // ─── Ranking (Drag & Drop) ──────────────────────────────────────────
 
   /**
-   * Simulate reordering ranking items using button clicks (up/down arrows)
-   * since programmatic drag-and-drop is unreliable.
+   * Simulate reordering ranking items using button clicks (up/down arrows).
    */
   static async simulateRanking(container: Element, desiredOrder: number[]) {
-    // MS Forms ranking usually has up/down arrows for reordering
-    const items = container.querySelectorAll('[data-automation-id="rankingItem"], .office-form-ranking-item');
+    const items = container.querySelectorAll('.rank-item, [data-automation-id="rankingItemContent"], [role="option"]');
     if (items.length === 0) return;
 
-    // Simple approach: click up/down buttons to rearrange
-    // For now, we just click items in the desired order if they support it
-    for (const idx of desiredOrder) {
-      if (items[idx]) {
-        const upButton = items[idx].querySelector('[aria-label*="up"], .move-up, button:first-child');
-        if (upButton) {
-          await this.simulateMouseClick(upButton as HTMLElement);
-          await this.sleep(200, 500);
-        }
+    for (const targetIndex of desiredOrder) {
+      const upBtn = container.querySelector(`[data-from="${targetIndex}"][aria-label*="up"]`) as HTMLElement | null;
+      if (upBtn && !upBtn.hasAttribute('disabled')) {
+        await this.simulateMouseClick(upBtn);
+        await this.sleep(150, 300);
       }
     }
   }

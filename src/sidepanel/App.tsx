@@ -1,11 +1,13 @@
 import { useState, useEffect, useCallback } from 'react';
 import { 
-  Play, RefreshCw, Key, Database, MousePointer2, Upload, Download,
+  Play, RefreshCw, Key, Upload, Download,
   AlertTriangle, StopCircle, Scan, Eye, EyeOff, Sparkles, 
-  Trash2, Zap, Layout, CheckCircle2, Bot, Pencil, X
+  Trash2, Zap, Layout, CheckCircle2, Bot, Pencil, X,
+  List, SlidersHorizontal, RotateCcw, Check, Calendar, Star
 } from 'lucide-react';
 import type { AutomationConfig, LogEntry, FormField } from '../common/store';
 import { defaultConfig } from '../common/store';
+import { EntropyZone } from './EntropyZone';
 
 // ─── Constants ───────────────────────────────────────────────────────
 
@@ -18,6 +20,7 @@ const TYPE_BADGES: Record<string, { label: string; color: string }> = {
   likert: { label: 'LIKERT', color: '#004e8c' },
   rating: { label: 'RATING', color: '#ffb900' },
   ranking: { label: 'RANKING', color: '#498205' },
+  nps: { label: 'NPS', color: '#8764b8' },
   date: { label: 'DATE', color: '#0063b1' },
   file: { label: 'FILE', color: '#d13438' },
 };
@@ -27,9 +30,7 @@ const API_KEY_NAME = 'GEMINI_API_KEY';
 export default function App() {
   const [config, setConfig] = useState<AutomationConfig | null>(null);
   const [apiKey, setApiKey] = useState('');
-  const [isCharging, setIsCharging] = useState(false);
   const [isApiKeySet, setIsApiKeySet] = useState(false);
-  const [countdown, setCountdown] = useState(0);
   const [importText, setImportText] = useState('');
   const [keySaveStatus, setKeySaveStatus] = useState<'saved' | 'error' | null>(null);
   const [exportCopied, setExportCopied] = useState(false);
@@ -39,6 +40,7 @@ export default function App() {
   const [validationText, setValidationText] = useState<string | null>(null);
   const [testingField, setTestingField] = useState<string | null>(null);
   const [maskedKey, setMaskedKey] = useState<string | null>(null);
+  const [expandedOptions, setExpandedOptions] = useState<Record<string, boolean>>({});
 
   const isRunning = config?.status === 'filling' || config?.status === 'submitting' || config?.status === 'waiting';
   const isEntropyCharged = config?.isEntropyCharged || false;
@@ -51,6 +53,29 @@ export default function App() {
         const data = await chrome.storage.local.get(['config', API_KEY_NAME]);
         let currentConfig = data.config ? { ...defaultConfig, ...(data.config as any) } : defaultConfig;
         
+        // Auto-sanitize legacy duplicate fields from storage and ensure questionId is used as id
+        if (currentConfig.recipe?.fields) {
+          const seen = new Set<string>();
+          const cleanFields: FormField[] = [];
+          for (const f of currentConfig.recipe.fields) {
+            if (!seen.has(f.title)) {
+              const qId = f.questionId && f.questionId.startsWith('QuestionId_')
+                ? f.questionId
+                : (f.id && f.id.startsWith('QuestionId_') ? f.id : `QuestionId_${cleanFields.length + 1}`);
+              cleanFields.push({ ...f, id: qId, questionId: qId });
+              seen.add(f.title);
+            }
+          }
+          currentConfig = {
+            ...currentConfig,
+            recipe: {
+              ...currentConfig.recipe,
+              fields: cleanFields,
+            },
+          };
+          chrome.storage.local.set({ config: currentConfig });
+        }
+
         setConfig(currentConfig);
         
         if (data[API_KEY_NAME]) {
@@ -134,56 +159,44 @@ export default function App() {
   const handleStopRecording = async () => {
     const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
     if (tabs[0]?.id) {
-      const res = await safeSend(tabs[0].id, { type: 'STOP_RECORDING' });
+      const res = await safeSend(tabs[0].id, { type: 'STOP_RECORDING', recipe: config?.recipe });
       if (res?.success) save({ recipe: res.recipe, status: 'idle' });
       else save({ status: 'idle' });
     }
   };
 
-  const handleStartEntropy = async () => {
-    setIsCharging(true);
-    setCountdown(0);
+  const handleRun = async () => {
+    if (!config?.recipe || isRunning) return;
+    setConnError(null);
 
     const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
     const tabId = tabs[0]?.id;
-    if (tabId) {
-      await safeSend(tabId, { type: 'START_ENTROPY' });
+    if (!tabId) {
+      setConnError('No active tab found. Please open your Microsoft Form tab.');
+      return;
     }
 
-    // Poll remote entropy progress (movement-based, not timer-based)
-    const interval = setInterval(async () => {
-      let remoteProgress = 0;
-      if (tabId) {
-        const res = await safeSend(tabId, { type: 'GET_ENTROPY_PROGRESS' });
-        remoteProgress = res?.progress || 0;
-      }
+    save({ 
+      status: 'filling', 
+      currentSubmission: 0, 
+      successCount: 0, 
+      failureCount: 0, 
+      logs: [],
+      isEntropyCharged: true 
+    });
 
-      setCountdown(remoteProgress);
-      
-      if (remoteProgress >= 100) {
-        clearInterval(interval);
-        if (tabId) await safeSend(tabId, { type: 'STOP_ENTROPY' });
-        setIsCharging(false);
-        save({ isEntropyCharged: true });
-      }
-    }, 150);
-  };
+    const res = await safeSend(tabId, { 
+      type: 'RUN_AUTOMATION', 
+      recipe: config.recipe, 
+      totalSubmissions: config.submissionsRequired || 1,
+      minDelay: config.disableEntropy ? 50 : (config.minDelayMs || 400),
+      maxDelay: config.disableEntropy ? 150 : (config.maxDelayMs || 1200),
+      disableEntropy: config.disableEntropy || false,
+    });
 
-  const handleRun = async () => {
-    if (!config?.recipe) return;
-    const canSkipEntropy = config.disableEntropy || isEntropyCharged;
-    if (!canSkipEntropy) return;
-    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (tabs[0]?.id) {
-      save({ status: 'filling', currentSubmission: 0, successCount: 0, failureCount: 0, logs: [] });
-      await safeSend(tabs[0].id, { 
-        type: 'RUN_AUTOMATION', 
-        recipe: config.recipe, 
-        totalSubmissions: config.submissionsRequired,
-        minDelay: config.disableEntropy ? 50 : (config.minDelayMs || 400),
-        maxDelay: config.disableEntropy ? 150 : (config.maxDelayMs || 1200),
-        disableEntropy: config.disableEntropy || false,
-      });
+    if (!res) {
+      setConnError('Could not connect to the form page. Please reload the form tab and try again.');
+      save({ status: 'idle' });
     }
   };
 
@@ -210,7 +223,7 @@ export default function App() {
           
           const model = config?.modelName || 'gemini-flash-latest';
           const prompt = config?.testPrompt || 'Just say Cheese';
-          const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(key)}`;
+          const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(String(key))}`;
           
           const resp = await fetch(url, {
             method: 'POST',
@@ -259,7 +272,37 @@ export default function App() {
 
   const handleExportRecipe = async () => {
     if (!config?.recipe) return;
-    const json = JSON.stringify(config.recipe, null, 2);
+    const seen = new Set<string>();
+    const cleanFields: FormField[] = [];
+    for (const f of config.recipe.fields) {
+      if (!seen.has(f.title)) {
+        const qId = f.questionId && f.questionId.startsWith('QuestionId_')
+          ? f.questionId
+          : (f.id && f.id.startsWith('QuestionId_') ? f.id : `QuestionId_${cleanFields.length + 1}`);
+        cleanFields.push({
+          id: qId,
+          type: f.type,
+          title: f.title,
+          questionId: qId,
+          required: f.required,
+          ...(f.options && f.options.length > 0 ? { options: f.options } : {}),
+          ...(f.placeholder ? { placeholder: f.placeholder } : {}),
+          ...(f.charLimit ? { charLimit: f.charLimit } : {}),
+          ...(f.wordLimit ? { wordLimit: f.wordLimit } : {}),
+          enabled: f.enabled ?? true,
+          useAI: f.useAI ?? (f.type === 'text' || f.type === 'textarea'),
+          ...(f.manualOverride ? { manualOverride: f.manualOverride } : {}),
+        } as FormField);
+        seen.add(f.title);
+      }
+    }
+
+    const cleanRecipe = {
+      url: config.recipe.url || window.location.href,
+      fields: cleanFields,
+    };
+
+    const json = JSON.stringify(cleanRecipe, null, 2);
     try {
       await navigator.clipboard.writeText(json);
       setExportCopied(true);
@@ -272,10 +315,18 @@ export default function App() {
     }
   };
 
-  const toggleField = (index: number, prop: keyof FormField) => {
+  const toggleQuestionProp = (title: string, prop: keyof FormField) => {
     if (!config?.recipe) return;
-    const fields = [...config.recipe.fields];
-    fields[index] = { ...fields[index], [prop]: !fields[index][prop] };
+    const first = config.recipe.fields.find(f => f.title === title);
+    if (!first) return;
+    const newVal = !first[prop];
+    const fields = config.recipe.fields.map(f => f.title === title ? { ...f, [prop]: newVal } : f);
+    save({ recipe: { ...config.recipe, fields } });
+  };
+
+  const updateQuestion = (title: string, updates: Partial<FormField>) => {
+    if (!config?.recipe) return;
+    const fields = config.recipe.fields.map(f => f.title === title ? { ...f, ...updates } : f);
     save({ recipe: { ...config.recipe, fields } });
   };
 
@@ -289,7 +340,7 @@ export default function App() {
     if (!config?.recipe) return;
     const relatedFields = config.recipe.fields.filter(f => f.title === title);
     if (relatedFields.length === 0) return;
-    const field = relatedFields[Math.floor(Math.random() * relatedFields.length)];
+    const field = relatedFields[0];
     setTestingField(title);
     const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
     if (tabs[0]?.id) {
@@ -410,22 +461,11 @@ export default function App() {
 
           {/* Entropy */}
           {!config.disableEntropy && (
-            <section style={{ ...styles.card, ...(isEntropyCharged ? styles.chargedCard : {}), padding: 0, overflow: 'hidden' }}>
-              <div style={{ padding: 16 }}>
-                <h3 style={styles.cardTitle}><MousePointer2 size={16} /> Human Entropy</h3>
-                <p style={styles.small}>Move your mouse on the form page to seed randomization.</p>
-                {isCharging ? (
-                  <div style={styles.entropyLargeZone}>
-                    <div style={styles.entropyVisualizer}><div style={styles.countdownNumLarge}>{countdown}%</div></div>
-                    <div style={styles.progressBarLarge}><div style={{ ...styles.progressFillLarge, width: `${countdown}%` }} /></div>
-                  </div>
-                ) : (
-                  <button onClick={handleStartEntropy} style={{ ...styles.fullBtn, marginTop: 12, background: isEntropyCharged ? '#10b981' : '#0078d4', color: '#fff' }}>
-                    {isEntropyCharged ? <><Database size={16} /> Entropy Charged</> : 'Charge Entropy'}
-                  </button>
-                )}
-              </div>
-            </section>
+            <EntropyZone
+              isEntropyCharged={isEntropyCharged}
+              onSaveConfig={save}
+              safeSend={safeSend}
+            />
           )}
         </div>
       ) : (
@@ -448,7 +488,31 @@ export default function App() {
                 {showImport && (
                   <div style={{ marginTop: 8 }}>
                     <textarea placeholder="Paste recipe JSON..." value={importText} onChange={e => setImportText(e.target.value)} style={styles.textarea} />
-                    <button onClick={() => { try { const r = JSON.parse(importText); if (r.fields) { save({ recipe: r }); setImportText(''); updateUIState({ showImport: false }); } else { alert('JSON must have a "fields" array'); } } catch { alert('Invalid JSON'); } }} style={styles.primaryBtn}>Import</button>
+                    <button onClick={() => {
+                      try {
+                        const r = JSON.parse(importText);
+                        if (r.fields && Array.isArray(r.fields)) {
+                          const seen = new Set<string>();
+                          const cleanFields: FormField[] = [];
+                          for (const f of r.fields) {
+                            if (!seen.has(f.title)) {
+                              const qId = f.questionId && f.questionId.startsWith('QuestionId_')
+                                ? f.questionId
+                                : (f.id && f.id.startsWith('QuestionId_') ? f.id : `QuestionId_${cleanFields.length + 1}`);
+                              cleanFields.push({ ...f, id: qId, questionId: qId });
+                              seen.add(f.title);
+                            }
+                          }
+                          save({ recipe: { ...r, fields: cleanFields } });
+                          setImportText('');
+                          updateUIState({ showImport: false });
+                        } else {
+                          alert('JSON must have a "fields" array');
+                        }
+                      } catch {
+                        alert('Invalid JSON');
+                      }
+                    }} style={styles.primaryBtn}>Import</button>
                   </div>
                 )}
               </div>
@@ -467,7 +531,29 @@ export default function App() {
               {showImport && (
                 <div style={{ marginBottom: 12 }}>
                   <textarea placeholder="Paste recipe JSON..." value={importText} onChange={e => setImportText(e.target.value)} style={styles.textarea} />
-                  <button onClick={() => { try { const r = JSON.parse(importText); if (r.fields) { save({ recipe: r }); setImportText(''); updateUIState({ showImport: false }); } } catch { alert('Invalid JSON'); } }} style={styles.primaryBtn}>Import</button>
+                  <button onClick={() => {
+                    try {
+                      const r = JSON.parse(importText);
+                      if (r.fields && Array.isArray(r.fields)) {
+                        const seen = new Set<string>();
+                        const cleanFields: FormField[] = [];
+                        for (const f of r.fields) {
+                          if (!seen.has(f.title)) {
+                            const qId = f.questionId && f.questionId.startsWith('QuestionId_')
+                              ? f.questionId
+                              : (f.id && f.id.startsWith('QuestionId_') ? f.id : `QuestionId_${cleanFields.length + 1}`);
+                            cleanFields.push({ ...f, id: qId, questionId: qId });
+                            seen.add(f.title);
+                          }
+                        }
+                        save({ recipe: { ...r, fields: cleanFields } });
+                        setImportText('');
+                        updateUIState({ showImport: false });
+                      }
+                    } catch {
+                      alert('Invalid JSON');
+                    }
+                  }} style={styles.primaryBtn}>Import</button>
                 </div>
               )}
 
@@ -487,34 +573,288 @@ export default function App() {
                 <div style={styles.questionList}>
                   {uniqueQuestions.map((f, i) => {
                     const badge = TYPE_BADGES[f.type] || { label: f.type, color: '#6b7280' };
-                    const realIdx = config.recipe!.fields.indexOf(f);
+                    const hasOptions = Array.isArray(f.options) && f.options.length > 0;
+                    const isOptionsExpanded = expandedOptions[f.title] || false;
+                    const isOverridden = f.manualOverride !== undefined && f.manualOverride !== null && f.manualOverride !== '';
+
                     return (
-                      <div key={i} style={styles.questionItem}>
+                      <div key={i} style={{ ...styles.questionItem, opacity: f.enabled ? 1 : 0.6 }}>
+                        {/* Header */}
                         <div style={styles.questionHeader}>
                           <span style={{ ...styles.typeBadge, background: badge.color }}>{badge.label}</span>
-                          <span style={styles.questionTitle}>{f.title}</span>
-                          {f.required && <span style={styles.requiredStar}>*</span>}
+                          <span style={styles.questionTitle} title={f.title}>{f.title}</span>
+                          {f.required && <span style={styles.requiredStar} title="Required">*</span>}
                         </div>
+
+                        {/* Controls */}
                         <div style={styles.questionControls}>
-                          <button title="Toggle Field" onClick={() => toggleField(realIdx, 'enabled')} style={{ ...styles.toggleBtn, color: f.enabled ? '#0078d4' : '#ccc', borderColor: f.enabled ? '#0078d4' : '#eee' }}>{f.enabled ? <Eye size={13}/> : <EyeOff size={13}/>}</button>
+                          <button 
+                            title={f.enabled ? 'Disable Question' : 'Enable Question'} 
+                            onClick={() => toggleQuestionProp(f.title, 'enabled')} 
+                            style={{ ...styles.toggleBtn, color: f.enabled ? '#0078d4' : '#9ca3af', borderColor: f.enabled ? '#0078d4' : '#e5e7eb' }}
+                          >
+                            {f.enabled ? <Eye size={13}/> : <EyeOff size={13}/>}
+                          </button>
+
                           {(f.type === 'text' || f.type === 'textarea') && (
-                            <button title="AI Toggle" onClick={() => toggleField(realIdx, 'useAI')} style={{ ...styles.toggleBtn, color: f.useAI ? '#7c3aed' : '#ccc', borderColor: f.useAI ? '#7c3aed' : '#eee' }}><Sparkles size={13}/></button>
+                            <button 
+                              title={f.useAI ? 'AI Generation Enabled' : 'AI Generation Disabled'} 
+                              onClick={() => toggleQuestionProp(f.title, 'useAI')} 
+                              style={{ ...styles.toggleBtn, color: f.useAI ? '#7c3aed' : '#9ca3af', borderColor: f.useAI ? '#7c3aed' : '#e5e7eb' }}
+                            >
+                              <Sparkles size={13}/>
+                            </button>
                           )}
-                          <button title="Test" onClick={() => handleTestField(f.title)} disabled={testingField === f.title} style={styles.toggleBtn}>{testingField === f.title ? <RefreshCw size={13} className="spin"/> : <Play size={13}/>}</button>
-                          <button title="Remove" onClick={() => handleRemoveField(f.title)} style={{ ...styles.toggleBtn, color: '#ef4444', marginLeft: 'auto' }}><X size={13}/></button>
+
+                          <button 
+                            title="Test this question on active tab" 
+                            onClick={() => handleTestField(f.title)} 
+                            disabled={testingField === f.title} 
+                            style={styles.toggleBtn}
+                          >
+                            {testingField === f.title ? <RefreshCw size={13} className="spin"/> : <Play size={13}/>}
+                          </button>
+
+                          {isOverridden && (
+                            <span style={styles.overrideIndicatorBadge} title={`Default answer: ${f.manualOverride}`}>
+                              <CheckCircle2 size={11} color="#059669" /> Fixed
+                            </span>
+                          )}
+
+                          <button 
+                            title="Remove Question" 
+                            onClick={() => handleRemoveField(f.title)} 
+                            style={{ ...styles.toggleBtn, color: '#ef4444', marginLeft: 'auto' }}
+                          >
+                            <X size={13}/>
+                          </button>
                         </div>
-                        {f.enabled && (f.type === 'text' || f.type === 'textarea') && (
-                          <div style={{ marginTop: 8, display: 'flex', gap: 6 }}>
-                            <input placeholder="Manual override..." value={f.manualOverride || ''} onChange={e => {
-                              const fields = [...config.recipe!.fields];
-                              fields[realIdx] = { ...fields[realIdx], manualOverride: e.target.value };
-                              save({ recipe: { ...config.recipe!, fields } });
-                            }} style={{ ...styles.input, fontSize: 11, padding: '4px 8px' }} />
-                            <input type="number" placeholder="Limit" title="Word limit" value={f.wordLimit || ''} onChange={e => {
-                              const fields = [...config.recipe!.fields];
-                              fields[realIdx] = { ...fields[realIdx], wordLimit: parseInt(e.target.value) || undefined };
-                              save({ recipe: { ...config.recipe!, fields } });
-                            }} style={{ ...styles.input, fontSize: 11, padding: '4px 8px', maxWidth: 50 }} />
+
+                        {/* Scanned Options Display */}
+                        {hasOptions && (
+                          <div style={styles.optionsContainer}>
+                            <div style={styles.optionsHeader}>
+                              <span style={styles.optionsLabel}>
+                                <List size={12} /> Options ({f.options!.length})
+                              </span>
+                              {f.options!.length > 3 && (
+                                <button
+                                  onClick={() => setExpandedOptions(prev => ({ ...prev, [f.title]: !prev[f.title] }))}
+                                  style={styles.expandBtn}
+                                >
+                                  {isOptionsExpanded ? 'Show less' : `+${f.options!.length - 3} more`}
+                                </button>
+                              )}
+                            </div>
+                            <div style={styles.optionsList}>
+                              {(isOptionsExpanded ? f.options! : f.options!.slice(0, 3)).map((opt, optIdx) => (
+                                <span key={optIdx} style={styles.optionTag} title={opt}>
+                                  <span style={styles.optionNum}>{optIdx + 1}</span>
+                                  <span style={styles.optionText}>{opt}</span>
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Rating Scale Indicator */}
+                        {f.type === 'rating' && (
+                          <div style={styles.optionsContainer}>
+                            <span style={styles.optionsLabel}>
+                              <Star size={12} color="#f59e0b" /> Rating Scale: 1 to {f.options?.length || 5} Stars
+                            </span>
+                          </div>
+                        )}
+
+                        {/* NPS Scale Indicator */}
+                        {f.type === 'nps' && (
+                          <div style={styles.optionsContainer}>
+                            <span style={styles.optionsLabel}>
+                              <SlidersHorizontal size={12} color="#8764b8" /> NPS Score Scale (0 - 10)
+                            </span>
+                          </div>
+                        )}
+
+                        {/* Date Format Indicator */}
+                        {f.type === 'date' && (
+                          <div style={styles.optionsContainer}>
+                            <span style={styles.optionsLabel}>
+                              <Calendar size={12} color="#0078d4" /> Date Format: {f.placeholder || 'dd/MM/yyyy'}
+                            </span>
+                          </div>
+                        )}
+
+                        {/* Default Answer & Automation Settings */}
+                        {f.enabled && (
+                          <div style={styles.defaultAnswerContainer}>
+                            <div style={styles.defaultAnswerHeader}>
+                              <span style={styles.defaultAnswerLabel}>
+                                <SlidersHorizontal size={11} /> Default Answer for Automation
+                              </span>
+                              {isOverridden ? (
+                                <button
+                                  onClick={() => updateQuestion(f.title, { manualOverride: undefined })}
+                                  style={styles.clearOverrideBtn}
+                                  title="Reset to random automation"
+                                >
+                                  <RotateCcw size={10} /> Reset
+                                </button>
+                              ) : (
+                                <span style={styles.randomBadge}>🎲 Random</span>
+                              )}
+                            </div>
+
+                            {/* Radio / Dropdown / Likert Selector */}
+                            {(f.type === 'radio' || f.type === 'dropdown' || f.type === 'likert') && hasOptions && (
+                              <select
+                                value={f.manualOverride ?? ''}
+                                onChange={e => updateQuestion(f.title, { manualOverride: e.target.value || undefined })}
+                                style={styles.selectInput}
+                              >
+                                <option value="">🎲 Random (Auto-picked each run)</option>
+                                {f.options!.map((opt, oIdx) => (
+                                  <option key={oIdx} value={opt}>
+                                    Option {oIdx + 1}: {opt}
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+
+                            {/* Checkbox Multi-Pill Selector */}
+                            {f.type === 'checkbox' && hasOptions && (
+                              <div style={styles.checkboxOptionPills}>
+                                {f.options!.map((opt, oIdx) => {
+                                  const selectedParts = (f.manualOverride || '').split(',').map(s => s.trim().toLowerCase());
+                                  const isSelected = selectedParts.includes(opt.toLowerCase()) || selectedParts.includes(String(oIdx));
+                                  return (
+                                    <button
+                                      key={oIdx}
+                                      type="button"
+                                      onClick={() => {
+                                        let current = (f.manualOverride || '').split(',').map(s => s.trim()).filter(Boolean);
+                                        if (isSelected) {
+                                          current = current.filter(s => s.toLowerCase() !== opt.toLowerCase() && s !== String(oIdx));
+                                        } else {
+                                          current.push(opt);
+                                        }
+                                        updateQuestion(f.title, { manualOverride: current.length > 0 ? current.join(',') : undefined });
+                                      }}
+                                      style={{
+                                        ...styles.checkboxPill,
+                                        ...(isSelected ? styles.checkboxPillActive : {})
+                                      }}
+                                    >
+                                      {isSelected && <Check size={10} />}
+                                      <span>{opt}</span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+
+                            {/* Rating Selector */}
+                            {f.type === 'rating' && (
+                              <select
+                                value={f.manualOverride ?? ''}
+                                onChange={e => updateQuestion(f.title, { manualOverride: e.target.value || undefined })}
+                                style={styles.selectInput}
+                              >
+                                <option value="">🎲 Random Rating (Weighted positive)</option>
+                                {(f.options && f.options.length > 0 ? f.options : ['1 Star', '2 Stars', '3 Stars', '4 Stars', '5 Stars']).map((opt, oIdx) => (
+                                  <option key={oIdx} value={String(oIdx + 1)}>
+                                    ⭐ {oIdx + 1} Star - {opt}
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+
+                            {/* NPS Selector */}
+                            {f.type === 'nps' && (
+                              <div style={styles.npsRow}>
+                                <button
+                                  type="button"
+                                  title="Random NPS score"
+                                  onClick={() => updateQuestion(f.title, { manualOverride: undefined })}
+                                  style={{
+                                    ...styles.npsBtn,
+                                    ...(!f.manualOverride ? styles.npsBtnActive : {})
+                                  }}
+                                >
+                                  🎲
+                                </button>
+                                {['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10'].map(score => (
+                                  <button
+                                    key={score}
+                                    type="button"
+                                    onClick={() => updateQuestion(f.title, { manualOverride: score })}
+                                    style={{
+                                      ...styles.npsBtn,
+                                      ...(f.manualOverride === score ? styles.npsBtnActive : {})
+                                    }}
+                                  >
+                                    {score}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+
+                            {/* Date Selector */}
+                            {f.type === 'date' && (
+                              <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                                <select
+                                  value={f.manualOverride === 'today' ? 'today' : f.manualOverride ? 'custom' : ''}
+                                  onChange={e => {
+                                    const val = e.target.value;
+                                    if (val === 'today') updateQuestion(f.title, { manualOverride: 'today' });
+                                    else if (val === '') updateQuestion(f.title, { manualOverride: undefined });
+                                    else updateQuestion(f.title, { manualOverride: f.manualOverride && f.manualOverride !== 'today' ? f.manualOverride : '15/06/2025' });
+                                  }}
+                                  style={{ ...styles.selectInput, flex: 1 }}
+                                >
+                                  <option value="">🎲 Random Date (2024-2026)</option>
+                                  <option value="today">📅 Today's Date</option>
+                                  <option value="custom">✍️ Specific Fixed Date</option>
+                                </select>
+                                {f.manualOverride && f.manualOverride !== 'today' && (
+                                  <input
+                                    placeholder="DD/MM/YYYY"
+                                    value={f.manualOverride || ''}
+                                    onChange={e => updateQuestion(f.title, { manualOverride: e.target.value })}
+                                    style={{ ...styles.input, fontSize: 11, padding: '5px 8px', maxWidth: 110 }}
+                                  />
+                                )}
+                              </div>
+                            )}
+
+                            {/* Text / Textarea Override */}
+                            {(f.type === 'text' || f.type === 'textarea') && (
+                              <div style={{ display: 'flex', gap: 6 }}>
+                                <input 
+                                  placeholder={f.useAI ? "Fixed answer (leave empty for AI generation)..." : "Fixed default answer..."} 
+                                  value={f.manualOverride || ''} 
+                                  onChange={e => updateQuestion(f.title, { manualOverride: e.target.value || undefined })} 
+                                  style={{ ...styles.input, fontSize: 11, padding: '5px 8px' }} 
+                                />
+                                <input 
+                                  type="number" 
+                                  placeholder="Limit" 
+                                  title="Word limit" 
+                                  value={f.wordLimit || ''} 
+                                  onChange={e => updateQuestion(f.title, { wordLimit: parseInt(e.target.value) || undefined })} 
+                                  style={{ ...styles.input, fontSize: 11, padding: '5px 8px', maxWidth: 55 }} 
+                                />
+                              </div>
+                            )}
+
+                            {/* Ranking Override */}
+                            {f.type === 'ranking' && (
+                              <input
+                                placeholder="Order indices e.g. 0,1,2 (blank for random)"
+                                value={f.manualOverride || ''}
+                                onChange={e => updateQuestion(f.title, { manualOverride: e.target.value || undefined })}
+                                style={{ ...styles.input, fontSize: 11, padding: '5px 8px' }}
+                              />
+                            )}
                           </div>
                         )}
                       </div>
@@ -532,7 +872,7 @@ export default function App() {
                 <label style={styles.label}>Submissions Count:</label>
                 <input type="number" min={1} max={1000} value={config.submissionsRequired} onChange={e => save({ submissionsRequired: parseInt(e.target.value) || 1 })} style={{ ...styles.input, maxWidth: 80 }} />
               </div>
-              <button onClick={handleRun} disabled={isRunning || (!config.disableEntropy && !isEntropyCharged)} style={styles.bigBtn}>
+              <button onClick={handleRun} disabled={isRunning || !config.recipe} style={styles.bigBtn}>
                 <Play size={20} fill="currentColor" /> <span>{isRunning ? 'Running Automation...' : 'Start Automation'}</span>
               </button>
             </section>
@@ -634,4 +974,27 @@ const styles: Record<string, React.CSSProperties> = {
   validationResult: { marginTop: 16, padding: 16, background: '#f9fafb', borderRadius: 12, border: '1px solid #f3f4f6', fontSize: 12 },
   small: { fontSize: 11, color: '#666', marginTop: 4 },
   fieldSummary: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 8 },
+
+  overrideIndicatorBadge: { fontSize: 10, fontWeight: 700, color: '#059669', background: '#ecfdf5', border: '1px solid #a7f3d0', padding: '2px 6px', borderRadius: 6, display: 'flex', alignItems: 'center', gap: 4 },
+  optionsContainer: { background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8, padding: '7px 9px', marginTop: 8 },
+  optionsHeader: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 5 },
+  optionsLabel: { fontSize: 10, fontWeight: 700, color: '#64748b', display: 'flex', alignItems: 'center', gap: 4, textTransform: 'uppercase' as const, letterSpacing: '0.03em' },
+  optionsList: { display: 'flex', flexWrap: 'wrap', gap: 4 },
+  optionTag: { fontSize: 10, fontWeight: 600, color: '#334155', background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: 5, padding: '2px 6px', display: 'inline-flex', alignItems: 'center', gap: 4, maxWidth: '100%' },
+  optionNum: { fontSize: 9, fontWeight: 800, color: '#64748b', background: '#f1f5f9', borderRadius: 3, padding: '0 3px' },
+  optionText: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' as const, maxWidth: 220 },
+  expandBtn: { background: 'none', border: 'none', fontSize: 10, fontWeight: 700, color: '#0078d4', cursor: 'pointer', padding: 0 },
+
+  defaultAnswerContainer: { marginTop: 8, background: '#f0f7ff', border: '1px solid #cce3f8', borderRadius: 9, padding: '8px 10px' },
+  defaultAnswerHeader: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 },
+  defaultAnswerLabel: { fontSize: 10, fontWeight: 700, color: '#005a9e', display: 'flex', alignItems: 'center', gap: 4, textTransform: 'uppercase' as const, letterSpacing: '0.03em' },
+  clearOverrideBtn: { background: 'none', border: 'none', color: '#ef4444', cursor: 'pointer', fontSize: 10, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 3, padding: '1px 4px', borderRadius: 4 },
+  randomBadge: { fontSize: 10, fontWeight: 600, color: '#64748b' },
+  selectInput: { width: '100%', padding: '5px 8px', border: '1px solid #cbd5e1', borderRadius: 7, fontSize: 11, background: '#ffffff', outline: 'none', color: '#1e293b', fontWeight: 500 },
+  checkboxOptionPills: { display: 'flex', flexWrap: 'wrap', gap: 4 },
+  checkboxPill: { background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: 6, padding: '3px 8px', fontSize: 10, fontWeight: 600, color: '#475569', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 4, transition: 'all 0.15s ease' },
+  checkboxPillActive: { background: '#0078d4', borderColor: '#0078d4', color: '#ffffff' },
+  npsRow: { display: 'flex', gap: 2, overflowX: 'auto' as const, paddingBottom: 2 },
+  npsBtn: { flex: 1, minWidth: 20, height: 24, border: '1px solid #cbd5e1', borderRadius: 5, background: '#ffffff', fontSize: 9, fontWeight: 700, color: '#334155', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 0 },
+  npsBtnActive: { background: '#8764b8', borderColor: '#8764b8', color: '#ffffff' },
 };
