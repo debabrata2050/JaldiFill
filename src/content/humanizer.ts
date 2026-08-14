@@ -5,12 +5,16 @@
  */
 export class Humanizer {
   static entropyDisabled = false;
+  static speed: 'slow' | 'normal' | 'fast' = 'normal';
 
   // ─── Timing ──────────────────────────────────────────────────────────
 
   static async sleep(min: number, max: number) {
     if (this.entropyDisabled) return Promise.resolve();
-    const delay = Math.floor(Math.random() * (max - min + 1) + min);
+    const mult = this.speed === 'fast' ? 0.2 : this.speed === 'slow' ? 1.25 : 0.55;
+    const effectiveMin = Math.max(5, Math.floor(min * mult));
+    const effectiveMax = Math.max(effectiveMin, Math.floor(max * mult));
+    const delay = Math.floor(Math.random() * (effectiveMax - effectiveMin + 1) + effectiveMin);
     return new Promise(resolve => setTimeout(resolve, delay));
   }
 
@@ -22,25 +26,32 @@ export class Humanizer {
    */
   static async simulateMousePath(targetElement: HTMLElement) {
     if (this.entropyDisabled) return;
+    if (this.speed === 'fast') {
+      const rect = targetElement.getBoundingClientRect();
+      const x = rect.left + rect.width / 2;
+      const y = rect.top + rect.height / 2;
+      document.dispatchEvent(new MouseEvent('mousemove', { clientX: x, clientY: y, bubbles: true }));
+      return;
+    }
+
     const rect = targetElement.getBoundingClientRect();
-    const targetX = rect.left + rect.width / 2 + (Math.random() * 10 - 5);
-    const targetY = rect.top + rect.height / 2 + (Math.random() * 10 - 5);
+    const targetX = rect.left + rect.width / 2 + (Math.random() * 8 - 4);
+    const targetY = rect.top + rect.height / 2 + (Math.random() * 8 - 4);
 
     // Start from a random nearby position
-    const startX = targetX + (Math.random() * 200 - 100);
-    const startY = targetY + (Math.random() * 200 - 100);
+    const startX = targetX + (Math.random() * 120 - 60);
+    const startY = targetY + (Math.random() * 120 - 60);
 
     // Generate Bézier control points for natural curve
-    const cp1x = startX + (targetX - startX) * 0.3 + (Math.random() * 60 - 30);
-    const cp1y = startY + (targetY - startY) * 0.1 + (Math.random() * 60 - 30);
-    const cp2x = startX + (targetX - startX) * 0.7 + (Math.random() * 40 - 20);
-    const cp2y = startY + (targetY - startY) * 0.9 + (Math.random() * 40 - 20);
+    const cp1x = startX + (targetX - startX) * 0.3 + (Math.random() * 30 - 15);
+    const cp1y = startY + (targetY - startY) * 0.1 + (Math.random() * 30 - 15);
+    const cp2x = startX + (targetX - startX) * 0.7 + (Math.random() * 20 - 10);
+    const cp2y = startY + (targetY - startY) * 0.9 + (Math.random() * 20 - 10);
 
-    const steps = 8 + Math.floor(Math.random() * 8); // 8-15 intermediate points
+    const steps = this.speed === 'slow' ? 10 : 4;
 
     for (let i = 0; i <= steps; i++) {
       const t = i / steps;
-      // Cubic Bézier interpolation
       const u = 1 - t;
       const x = u * u * u * startX + 3 * u * u * t * cp1x + 3 * u * t * t * cp2x + t * t * t * targetX;
       const y = u * u * u * startY + 3 * u * u * t * cp1y + 3 * u * t * t * cp2y + t * t * t * targetY;
@@ -51,10 +62,8 @@ export class Humanizer {
         bubbles: true,
       }));
 
-      // Non-uniform delays — slower at start and end (like human movement)
-      const speedFactor = Math.sin(t * Math.PI); // peaks in middle
-      const delay = 10 + Math.floor((1 - speedFactor) * 25 + Math.random() * 10);
-      await this.sleep(delay, delay + 8);
+      const delay = this.speed === 'slow' ? 12 : 5;
+      await new Promise(r => setTimeout(r, delay));
     }
   }
 
@@ -75,25 +84,42 @@ export class Humanizer {
         innerInput.dispatchEvent(new Event('input', { bubbles: true }));
         innerInput.dispatchEvent(new Event('change', { bubbles: true }));
       }
-      await new Promise(r => setTimeout(r, 40));
+      await new Promise(r => setTimeout(r, 20));
       return;
     }
 
-    // Normal mode: full human simulation
-    const scrollBehavior = Math.random() > 0.3 ? 'smooth' : 'auto';
+    if (this.speed === 'fast') {
+      element.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      element.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+      element.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+      element.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0 }));
+      element.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0 }));
+      try { element.click(); } catch {}
+      const innerInput = element.querySelector('input') || (element.tagName === 'INPUT' ? element : null) as HTMLInputElement | null;
+      if (innerInput && (innerInput.type === 'radio' || innerInput.type === 'checkbox')) {
+        innerInput.checked = true;
+        innerInput.dispatchEvent(new Event('input', { bubbles: true }));
+        innerInput.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      await this.sleep(30, 80);
+      return;
+    }
+
+    // Normal / Slow mode: human simulation
+    const scrollBehavior = this.speed === 'slow' ? 'smooth' : 'auto';
     element.scrollIntoView({ behavior: scrollBehavior as ScrollBehavior, block: 'center' });
-    await this.sleep(150, 400);
+    await this.sleep(80, 250);
 
     // Move cursor along Bézier path to element
     await this.simulateMousePath(element);
 
     // Mouse event sequence
     element.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
-    await this.sleep(20, 80);
+    await this.sleep(10, 40);
     element.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
-    await this.sleep(20, 60);
+    await this.sleep(10, 30);
     element.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
-    await this.sleep(30, 90);
+    await this.sleep(15, 50);
     element.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0 }));
     element.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0 }));
     try { element.click(); } catch {}
@@ -105,14 +131,13 @@ export class Humanizer {
       innerInput.dispatchEvent(new Event('change', { bubbles: true }));
     }
 
-    await this.sleep(60, 180);
+    await this.sleep(30, 100);
   }
 
   // ─── Typing ──────────────────────────────────────────────────────────
 
   static async simulateTyping(element: HTMLInputElement | HTMLTextAreaElement, text: string) {
     if (this.entropyDisabled) {
-      // Fast mode: set value directly
       element.focus();
       const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set
         || Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
@@ -124,14 +149,35 @@ export class Humanizer {
       element.dispatchEvent(new Event('input', { bubbles: true }));
       element.dispatchEvent(new Event('change', { bubbles: true }));
       element.blur();
-      await new Promise(r => setTimeout(r, 30));
+      await new Promise(r => setTimeout(r, 20));
       return;
     }
 
-    // Normal mode: human-like typing
+    if (this.speed === 'fast') {
+      await this.simulateMouseClick(element);
+      element.focus();
+      for (let i = 0; i < text.length; i++) {
+        const char = text[i];
+        const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set
+          || Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
+        if (setter) {
+          setter.call(element, element.value + char);
+        } else {
+          element.value += char;
+        }
+        element.dispatchEvent(new Event('input', { bubbles: true }));
+        await new Promise(r => setTimeout(r, 8));
+      }
+      element.dispatchEvent(new Event('change', { bubbles: true }));
+      element.blur();
+      await this.sleep(30, 70);
+      return;
+    }
+
+    // Normal / Slow mode: human-like typing
     await this.simulateMouseClick(element);
     element.focus();
-    await this.sleep(80, 200);
+    await this.sleep(40, 120);
 
     // Clear existing text with realistic backspace sequence
     if (element.value.length > 0) {
@@ -144,20 +190,18 @@ export class Humanizer {
       }
       element.dispatchEvent(new Event('input', { bubbles: true }));
       element.dispatchEvent(new Event('change', { bubbles: true }));
-      await this.sleep(50, 150);
+      await this.sleep(30, 80);
     }
 
     // Type character by character with realistic jitter
     for (let i = 0; i < text.length; i++) {
       const char = text[i];
 
-      // Keydown
       element.dispatchEvent(new KeyboardEvent('keydown', {
         key: char, code: `Key${char.toUpperCase()}`,
         bubbles: true, cancelable: true,
       }));
 
-      // Update value using native setter to trigger React's synthetic events
       const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set
         || Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
       if (setter) {
@@ -166,36 +210,29 @@ export class Humanizer {
         element.value += char;
       }
 
-      // Input event
       element.dispatchEvent(new Event('input', { bubbles: true }));
 
-      // Keyup
       element.dispatchEvent(new KeyboardEvent('keyup', {
         key: char, code: `Key${char.toUpperCase()}`,
         bubbles: true, cancelable: true,
       }));
 
-      // Jittered delay — variable typing speed with occasional pauses
-      if (this.entropyDisabled) continue;
-      
       let delay: number;
+      const baseMult = this.speed === 'slow' ? 1.4 : 0.6;
       const rand = Math.random();
-      if (rand < 0.05) {
-        delay = 200 + Math.random() * 300; // 5% chance of long pause (thinking)
-      } else if (rand < 0.15) {
-        delay = 100 + Math.random() * 100; // 10% chance of medium pause
+      if (rand < 0.04) {
+        delay = (120 + Math.random() * 180) * baseMult;
       } else if (char === ' ') {
-        delay = 50 + Math.random() * 80; // Slightly slower after spaces
+        delay = (30 + Math.random() * 50) * baseMult;
       } else {
-        delay = 25 + Math.random() * 55; // Normal typing speed
+        delay = (15 + Math.random() * 35) * baseMult;
       }
-      await this.sleep(delay, delay + 15);
+      await this.sleep(delay, delay + 8);
     }
 
-    // Final events
     element.dispatchEvent(new Event('change', { bubbles: true }));
     element.blur();
-    await this.sleep(150, 400);
+    await this.sleep(60, 180);
   }
 
   // ─── Dropdown ────────────────────────────────────────────────────────

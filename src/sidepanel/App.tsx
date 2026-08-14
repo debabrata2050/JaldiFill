@@ -185,12 +185,17 @@ export default function App() {
       isEntropyCharged: true 
     });
 
+    const speed = config.speed || 'normal';
+    const minDelay = config.disableEntropy ? 40 : (config.minDelayMs || (speed === 'fast' ? 80 : speed === 'slow' ? 600 : 250));
+    const maxDelay = config.disableEntropy ? 120 : (config.maxDelayMs || (speed === 'fast' ? 250 : speed === 'slow' ? 1500 : 600));
+
     const res = await safeSend(tabId, { 
       type: 'RUN_AUTOMATION', 
       recipe: config.recipe, 
       totalSubmissions: config.submissionsRequired || 1,
-      minDelay: config.disableEntropy ? 50 : (config.minDelayMs || 400),
-      maxDelay: config.disableEntropy ? 150 : (config.maxDelayMs || 1200),
+      minDelay,
+      maxDelay,
+      speed,
       disableEntropy: config.disableEntropy || false,
     });
 
@@ -344,7 +349,12 @@ export default function App() {
     setTestingField(title);
     const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
     if (tabs[0]?.id) {
-      await safeSend(tabs[0].id, { type: 'TEST_QUESTION', field, disableEntropy: config.disableEntropy });
+      await safeSend(tabs[0].id, { 
+        type: 'TEST_QUESTION', 
+        field, 
+        disableEntropy: config.disableEntropy,
+        speed: config.speed || 'normal',
+      });
     }
     setTestingField(null);
   };
@@ -451,6 +461,35 @@ export default function App() {
               <label style={{ ...styles.label, width: 90, marginBottom: 0 }}>Model:</label>
               <input type="text" value={config.modelName || 'gemini-flash-latest'} onChange={e => save({ modelName: e.target.value })} style={styles.input} />
             </div>
+            
+            {/* Speed Selection */}
+            <div style={{ marginBottom: 12 }}>
+              <label style={styles.label}>Automation Speed:</label>
+              <div style={styles.speedSelector}>
+                <button
+                  onClick={() => save({ speed: 'slow', minDelayMs: 600, maxDelayMs: 1500 })}
+                  style={{ ...styles.speedBtn, ...(config.speed === 'slow' ? styles.speedBtnActiveSlow : {}) }}
+                  title="Slow & stealthy delays (600ms - 1500ms)"
+                >
+                  🐢 Slow
+                </button>
+                <button
+                  onClick={() => save({ speed: 'normal', minDelayMs: 250, maxDelayMs: 600 })}
+                  style={{ ...styles.speedBtn, ...((!config.speed || config.speed === 'normal') ? styles.speedBtnActive : {}) }}
+                  title="Balanced human speed (250ms - 600ms)"
+                >
+                  ⚡ Normal
+                </button>
+                <button
+                  onClick={() => save({ speed: 'fast', minDelayMs: 80, maxDelayMs: 250 })}
+                  style={{ ...styles.speedBtn, ...(config.speed === 'fast' ? styles.speedBtnActiveFast : {}) }}
+                  title="Super fast automation (80ms - 250ms)"
+                >
+                  🚀 Fast
+                </button>
+              </div>
+            </div>
+
             <div style={{ ...styles.row, marginBottom: 12 }}>
               <label style={{ ...styles.label, flex: 1, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 8, marginBottom: 0 }}>
                 <input type="checkbox" checked={config.disableEntropy || false} onChange={e => save({ disableEntropy: e.target.checked, ...(e.target.checked ? { isEntropyCharged: true } : {}) })} />
@@ -868,6 +907,39 @@ export default function App() {
           {/* Execution Runner */}
           {config.recipe && (
             <section style={styles.card}>
+              {/* Quick Speed Switcher */}
+              <div style={{ marginBottom: 14 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                  <label style={{ ...styles.label, marginBottom: 0 }}>Automation Speed:</label>
+                  <span style={{ fontSize: 10, color: config.speed === 'fast' ? '#e11d48' : config.speed === 'slow' ? '#059669' : '#0078d4', fontWeight: 700 }}>
+                    {config.speed === 'fast' ? '🚀 Fast (~100ms)' : config.speed === 'slow' ? '🐢 Slow (Stealth)' : '⚡ Normal (~300ms)'}
+                  </span>
+                </div>
+                <div style={styles.speedSelector}>
+                  <button
+                    onClick={() => save({ speed: 'slow', minDelayMs: 600, maxDelayMs: 1500 })}
+                    style={{ ...styles.speedBtn, ...(config.speed === 'slow' ? styles.speedBtnActiveSlow : {}) }}
+                    title="Slow & stealthy delays"
+                  >
+                    🐢 Slow
+                  </button>
+                  <button
+                    onClick={() => save({ speed: 'normal', minDelayMs: 250, maxDelayMs: 600 })}
+                    style={{ ...styles.speedBtn, ...((!config.speed || config.speed === 'normal') ? styles.speedBtnActive : {}) }}
+                    title="Balanced human speed"
+                  >
+                    ⚡ Normal
+                  </button>
+                  <button
+                    onClick={() => save({ speed: 'fast', minDelayMs: 80, maxDelayMs: 250 })}
+                    style={{ ...styles.speedBtn, ...(config.speed === 'fast' ? styles.speedBtnActiveFast : {}) }}
+                    title="Super fast automation"
+                  >
+                    🚀 Fast
+                  </button>
+                </div>
+              </div>
+
               <div style={{ ...styles.row, marginBottom: 16 }}>
                 <label style={styles.label}>Submissions Count:</label>
                 <input type="number" min={1} max={1000} value={config.submissionsRequired} onChange={e => save({ submissionsRequired: parseInt(e.target.value) || 1 })} style={{ ...styles.input, maxWidth: 80 }} />
@@ -997,4 +1069,10 @@ const styles: Record<string, React.CSSProperties> = {
   npsRow: { display: 'flex', gap: 2, overflowX: 'auto' as const, paddingBottom: 2 },
   npsBtn: { flex: 1, minWidth: 20, height: 24, border: '1px solid #cbd5e1', borderRadius: 5, background: '#ffffff', fontSize: 9, fontWeight: 700, color: '#334155', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 0 },
   npsBtnActive: { background: '#8764b8', borderColor: '#8764b8', color: '#ffffff' },
+
+  speedSelector: { display: 'flex', background: '#f3f4f6', padding: 3, borderRadius: 10, gap: 4, width: '100%' },
+  speedBtn: { flex: 1, padding: '7px 8px', background: 'none', border: 'none', borderRadius: 7, cursor: 'pointer', fontWeight: 700, color: '#64748b', fontSize: 11, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 4, transition: 'all 0.15s ease' },
+  speedBtnActive: { background: '#ffffff', color: '#0078d4', boxShadow: '0 1px 3px rgba(0,0,0,0.1)' },
+  speedBtnActiveSlow: { background: '#ffffff', color: '#059669', boxShadow: '0 1px 3px rgba(0,0,0,0.1)' },
+  speedBtnActiveFast: { background: '#ffffff', color: '#e11d48', boxShadow: '0 1px 3px rgba(0,0,0,0.1)' },
 };

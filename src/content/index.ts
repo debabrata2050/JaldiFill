@@ -112,9 +112,10 @@ chrome.runtime.onMessage.addListener((message: any, _sender: chrome.runtime.Mess
 
   if (message.type === 'RUN_AUTOMATION') {
     automationStopped = false;
-    const minDelay = message.minDelay || 400;
-    const maxDelay = message.maxDelay || 1200;
+    const minDelay = message.minDelay || 300;
+    const maxDelay = message.maxDelay || 800;
     Humanizer.entropyDisabled = message.disableEntropy || false;
+    Humanizer.speed = message.speed || 'normal';
     runAutomationLoop(message.recipe, message.totalSubmissions || 1, minDelay, maxDelay)
       .then(() => sendResponse({ success: true }))
       .catch((err) => sendResponse({ error: err.message }));
@@ -131,6 +132,7 @@ chrome.runtime.onMessage.addListener((message: any, _sender: chrome.runtime.Mess
 
   if (message.type === 'TEST_QUESTION') {
     Humanizer.entropyDisabled = message.disableEntropy || false;
+    Humanizer.speed = message.speed || 'normal';
     testQuestion(message.field)
       .then(() => sendResponse({ success: true }))
       .catch((err) => sendResponse({ error: err.message }));

@@ -19,6 +19,7 @@ export interface AutomationConfig {
   minDelayMs?: number;
   maxDelayMs?: number;
   disableEntropy?: boolean;
+  speed?: 'slow' | 'normal' | 'fast';
   modelName?: string;
   testPrompt?: string;
 }
@@ -78,6 +79,7 @@ export const defaultConfig: AutomationConfig = {
   minDelayMs: 400,
   maxDelayMs: 1200,
   disableEntropy: false,
+  speed: 'normal',
   modelName: 'gemini-flash-latest',
 };
 
